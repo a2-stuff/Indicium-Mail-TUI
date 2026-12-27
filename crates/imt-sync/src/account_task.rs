@@ -153,8 +153,9 @@ pub(crate) async fn fetch_and_persist_envelopes(
 }
 
 /// Refresh flags of existing messages in `range` via a lightweight
-/// `UID FETCH (UID FLAGS)` and emit `MessageFlagsChanged` only for messages
-/// whose flags actually changed.
+/// `UID FETCH (UID FLAGS)`, emit `MessageFlagsChanged` only for messages whose
+/// flags actually changed, and prune local messages that vanished from the
+/// server folder (e.g. moved/deleted from another client).
 pub(crate) async fn refresh_folder_flags(
     db: &Db,
     tx: &mpsc::UnboundedSender<SyncEvent>,
@@ -169,13 +170,15 @@ pub(crate) async fn refresh_folder_flags(
         .await
         .map_err(|e| format!("load existing flags: {}", e))?;
     let fetched = backend
-        .fetch_flags(folder_path, range)
+        .fetch_flags(folder_path, range.clone())
         .await
         .map_err(|e| format!("fetch flags: {}", e))?;
+    let mut fetched_uids = HashSet::with_capacity(fetched.len());
     let mut updates = Vec::new();
     let mut events = Vec::new();
     for ff in fetched {
         let uid = Uid(ff.uid);
+        fetched_uids.insert(uid);
         if let Some((message_id, previous)) = existing.get_mut(&uid) {
             if !same_flags(previous, &ff.flags) {
                 *previous = ff.flags.clone();
@@ -193,7 +196,35 @@ pub(crate) async fn refresh_folder_flags(
             let _ = tx.send(SyncEvent::MessageFlagsChanged { message_id, flags });
         }
     }
+
+    // Only prune when the server actually returned flags data (POP3 has no
+    // server-side flags and returns an empty list).
+    if !fetched_uids.is_empty() {
+        let missing: Vec<Uid> = existing
+            .keys()
+            .copied()
+            .filter(|uid| uid_in_range(&range, *uid) && !fetched_uids.contains(uid))
+            .collect();
+        if !missing.is_empty() {
+            msg_repo
+                .delete_by_uids(folder_id, &missing)
+                .await
+                .map_err(|e| format!("delete stale messages: {}", e))?;
+            for uid in missing {
+                let _ = tx.send(SyncEvent::MessageRemoved { folder_id, uid });
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether `uid` falls inside the requested range.
+fn uid_in_range(range: &UidRange, uid: Uid) -> bool {
+    match range {
+        UidRange::Range(start, end) => uid.0 >= *start && uid.0 <= *end,
+        UidRange::Set(uids) => uids.contains(&uid.0),
+        UidRange::All => true,
+    }
 }
 
 /// Compare flag sets ignoring server ordering.
@@ -575,8 +606,9 @@ fn _force_use_unused_imports(
 
 #[cfg(test)]
 mod skip_tests {
-    use super::{is_folder_skipped, same_flags};
-    use imt_core::Flag;
+    use super::{is_folder_skipped, same_flags, uid_in_range};
+    use imt_core::{Flag, Uid};
+    use imt_net::backend::UidRange;
 
     #[test]
     fn skip_folder_is_case_insensitive_exact_match() {
@@ -593,5 +625,17 @@ mod skip_tests {
         assert!(same_flags(&[Flag::Seen, Flag::Flagged], &[Flag::Flagged, Flag::Seen]));
         assert!(!same_flags(&[Flag::Seen], &[Flag::Seen, Flag::Flagged]));
         assert!(!same_flags(&[Flag::Seen], &[Flag::Flagged]));
+    }
+
+    #[test]
+    fn uid_range_membership() {
+        let range = UidRange::Range(10, 20);
+        assert!(uid_in_range(&range, Uid(10)));
+        assert!(uid_in_range(&range, Uid(20)));
+        assert!(!uid_in_range(&range, Uid(9)));
+        let set = UidRange::Set(vec![5, 7]);
+        assert!(uid_in_range(&set, Uid(7)));
+        assert!(!uid_in_range(&set, Uid(6)));
+        assert!(uid_in_range(&UidRange::All, Uid(1)));
     }
 }

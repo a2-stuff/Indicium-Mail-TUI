@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`\Noselect` folders** (such as Gmail's `[Gmail]` hierarchy placeholder) are skipped by folder listing and stale local folder rows are cleaned up.
 - **Manual folder refresh** (`F5`) no longer re-fetches the whole folder when there are no new UIDs; it refreshes existing message flags via a lightweight `UID FETCH (UID FLAGS)` and updates folder counts instead.
 - **Initial sync speed on large mailboxes:** `MessageAdded` snapshot updates now fetch only the single message instead of re-reading the 500-row window per event, and envelope persistence batches SQLite upserts in a transaction per fetch chunk.
+- **Stale cached messages deleted/moved on the server no longer fail with `uid ... not found`:** refresh prunes local UIDs missing from the server's flag response, and opening a message whose UID is gone removes the stale local row and reports that it no longer exists.
 
 ## [0.3.0] - 2026-06-23
 

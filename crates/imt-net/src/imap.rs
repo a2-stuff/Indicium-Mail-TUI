@@ -774,7 +774,7 @@ impl MailBackend for ImapBackend {
 
         let f = fetches
             .first()
-            .ok_or_else(|| NetError::Protocol(format!("uid {} not found", uid)))?;
+            .ok_or_else(|| NetError::NotFound(format!("uid {} not found", uid)))?;
         let body_bytes = f
             .body()
             .ok_or_else(|| NetError::Protocol("fetch missing body".into()))?;
@@ -1201,7 +1201,10 @@ mod fetch_recovery_tests {
             } else if command.starts_with("SELECT") {
                 format!("{tag} OK [READ-WRITE] SELECT completed\r\n")
             } else if command.starts_with("UID FETCH") {
-                if command.contains("(UID FLAGS)") {
+                if command.contains("BODY.PEEK[]") {
+                    // Missing UID: server acknowledges the command with no FETCH.
+                    format!("{tag} OK UID FETCH completed\r\n")
+                } else if command.contains("(UID FLAGS)") {
                     format!(
                         "* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged))\r\n{tag} OK UID FETCH completed\r\n"
                     )
@@ -1299,6 +1302,27 @@ mod fetch_recovery_tests {
         assert_eq!(flags[0].uid, 1);
         assert!(flags[0].flags.contains(&Flag::Seen));
         assert!(flags[0].flags.contains(&Flag::Flagged));
+        let _ = backend.disconnect().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_body_returns_not_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let retried = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(mock_imap_server(listener, Arc::clone(&retried)));
+
+        let provider: PasswordProvider = Arc::new(|_| Some("pass".into()));
+        let mut backend = ImapBackend::new(test_account(port), provider);
+        backend.connect().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.fetch_body("INBOX", 387054),
+        )
+        .await
+        .expect("body fetch timed out");
+        assert!(matches!(result, Err(NetError::NotFound(_))));
         let _ = backend.disconnect().await;
         server.abort();
     }

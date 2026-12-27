@@ -255,12 +255,24 @@ impl<'a> MessageRepo<'a> {
 
     /// Delete a message identified by `(folder, uid)`.
     pub async fn delete_by_uid(&self, folder_id: FolderId, uid: Uid) -> Result<()> {
+        self.delete_by_uids(folder_id, &[uid]).await
+    }
+
+    /// Delete several messages from a folder in one transaction.
+    pub async fn delete_by_uids(&self, folder_id: FolderId, uids: &[Uid]) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
         let folder_bytes = uuid_bytes(&folder_id.0);
-        sqlx::query("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")
-            .bind(&folder_bytes)
-            .bind(uid.0 as i64)
-            .execute(self.0)
-            .await?;
+        let mut tx = self.0.begin().await?;
+        for uid in uids {
+            sqlx::query("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")
+                .bind(&folder_bytes)
+                .bind(uid.0 as i64)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -505,6 +517,10 @@ mod has_attachments_tests {
         assert!(got.flags.contains(&Flag::Flagged));
         let flags_map = mrepo.uid_id_and_flags_by_folder(fld.id).await.unwrap();
         assert!(flags_map.get(&Uid(1)).unwrap().1.contains(&Flag::Flagged));
+
+        mrepo.delete_by_uids(fld.id, &[Uid(1)]).await.unwrap();
+        assert!(mrepo.get_by_uid(fld.id, Uid(1)).await.is_err());
+        assert_eq!(mrepo.uid_ids_by_folder(fld.id).await.unwrap().len(), 1);
 
         let _ = std::fs::remove_file(&path);
     }

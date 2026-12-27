@@ -288,7 +288,33 @@ impl SyncEngine {
         let provider = imap_provider_for(&acc);
         let mut backend = crate::backend::make_backend(&acc, provider);
         backend.connect().await?;
-        let body = backend.fetch_body(&folder.path, msg.uid.0).await?;
+        let body = match backend.fetch_body(&folder.path, msg.uid.0).await {
+            Ok(body) => body,
+            Err(imt_net::NetError::NotFound(_)) => {
+                let _ = backend.disconnect().await;
+                if let Err(e) = msg_repo.delete_by_uid(msg.folder_id, msg.uid).await {
+                    warn!(
+                        target: "imt-sync::engine",
+                        "removing stale message uid {} failed: {}",
+                        msg.uid.0,
+                        e
+                    );
+                } else {
+                    let _ = self.tx.send(SyncEvent::MessageRemoved {
+                        folder_id: msg.folder_id,
+                        uid: msg.uid,
+                    });
+                }
+                return Err(SyncError::Other(format!(
+                    "message uid {} no longer exists on the server; removed from local cache",
+                    msg.uid.0
+                )));
+            }
+            Err(e) => {
+                let _ = backend.disconnect().await;
+                return Err(e.into());
+            }
+        };
         msg_repo.set_body(message_id, &body).await?;
         let _ = self.tx.send(SyncEvent::MessageBodyFetched { message_id });
 
