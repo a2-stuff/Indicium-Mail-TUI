@@ -53,7 +53,9 @@ struct AccountTask {
 impl AccountTask {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel.notify_waiters();
+        // notify_one stores a permit if the worker is not currently waiting,
+        // closing the check-then-wait race with the AtomicBool flag.
+        self.cancel.notify_one();
     }
 }
 
@@ -292,23 +294,30 @@ impl SyncEngine {
             Ok(body) => body,
             Err(imt_net::NetError::NotFound(_)) => {
                 let _ = backend.disconnect().await;
-                if let Err(e) = msg_repo.delete_by_uid(msg.folder_id, msg.uid).await {
-                    warn!(
-                        target: "imt-sync::engine",
-                        "removing stale message uid {} failed: {}",
-                        msg.uid.0,
-                        e
-                    );
-                } else {
-                    let _ = self.tx.send(SyncEvent::MessageRemoved {
-                        folder_id: msg.folder_id,
-                        uid: msg.uid,
-                    });
+                match msg_repo.delete_by_uid(msg.folder_id, msg.uid).await {
+                    Ok(()) => {
+                        let _ = self.tx.send(SyncEvent::MessageRemoved {
+                            folder_id: msg.folder_id,
+                            uid: msg.uid,
+                        });
+                        return Err(SyncError::Other(format!(
+                            "message uid {} no longer exists on the server; removed from local cache",
+                            msg.uid.0
+                        )));
+                    }
+                    Err(e) => {
+                        warn!(
+                            target: "imt-sync::engine",
+                            "removing stale message uid {} failed: {}",
+                            msg.uid.0,
+                            e
+                        );
+                        return Err(SyncError::Other(format!(
+                            "message uid {} no longer exists on the server; failed to remove local copy: {}",
+                            msg.uid.0, e
+                        )));
+                    }
                 }
-                return Err(SyncError::Other(format!(
-                    "message uid {} no longer exists on the server; removed from local cache",
-                    msg.uid.0
-                )));
             }
             Err(e) => {
                 let _ = backend.disconnect().await;
