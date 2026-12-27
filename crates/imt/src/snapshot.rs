@@ -1,7 +1,7 @@
 //! In-memory snapshot of mail state, refreshed from `SyncEvent`s and
 //! initial loads from the store. Provides O(1) sync reads for the TUI.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -9,7 +9,7 @@ use anyhow::Result;
 use imt_core::{
     Account, AccountId, Draft, Flag, Folder, FolderId, Message, MessageBody, MessageId, SyncEvent,
 };
-use imt_store::{AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo};
+use imt_store::{AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo, StoreError};
 use lru::LruCache;
 
 /// Read-only snapshot of mail state, shared with the TUI.
@@ -138,6 +138,15 @@ impl Snapshot {
                 let folders = FolderRepo::new(pool).list_by_account(*account_id).await?;
                 self.write(|s| {
                     s.folders_by_account.insert(*account_id, folders);
+                    // Drop cached messages for folders removed from the server
+                    // or excluded via skip_folders.
+                    let valid: HashSet<FolderId> = s
+                        .folders_by_account
+                        .values()
+                        .flatten()
+                        .map(|f| f.id)
+                        .collect();
+                    s.messages_by_folder.retain(|id, _| valid.contains(id));
                 });
             }
             SyncEvent::FolderCountsChanged { folder_id, total, unread } => {
@@ -154,8 +163,10 @@ impl Snapshot {
                 // Update just this message instead of re-reading the 500-row
                 // window for every event: an initial sync emits one event per
                 // message, so a full-window query here is O(messages * 500).
-                let Ok(msg) = MessageRepo::new(pool).get(*message_id).await else {
-                    return Ok(());
+                let msg = match MessageRepo::new(pool).get(*message_id).await {
+                    Ok(msg) => msg,
+                    Err(StoreError::NotFound) => return Ok(()),
+                    Err(e) => return Err(e.into()),
                 };
                 let is_inbox = self.read(|s| {
                     s.folders_by_account.values().any(|fs| {
@@ -337,6 +348,20 @@ mod tests {
             .unwrap();
         let got = snapshot.read(|s| s.messages_by_folder.get(&folder.id).cloned().unwrap());
         assert_eq!(got.len(), 1);
+
+        // A folder removed from the server (or excluded via skip_folders) is
+        // pruned from the snapshot together with its cached messages.
+        FolderRepo::new(db.pool()).delete(folder.id).await.unwrap();
+        snapshot
+            .apply_event(
+                &db,
+                &SyncEvent::FolderListUpdated {
+                    account_id: acc.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!snapshot.read(|s| s.messages_by_folder.contains_key(&folder.id)));
 
         let _ = std::fs::remove_file(&path);
     }

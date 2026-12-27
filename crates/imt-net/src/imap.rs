@@ -26,8 +26,8 @@ use imt_core::{
 };
 
 use crate::backend::{
-    EnvelopeFetch, FolderInfo, FolderState, IdleEvent, IdleHandle, IdleHandleImpl, MailBackend,
-    UidRange,
+    EnvelopeFetch, FlagFetch, FolderInfo, FolderState, IdleEvent, IdleHandle, IdleHandleImpl,
+    MailBackend, UidRange,
 };
 use crate::error::{NetError, Result};
 
@@ -598,6 +598,7 @@ impl ImapBackend {
         }
         Ok(out)
     }
+
 }
 
 #[async_trait]
@@ -717,6 +718,37 @@ impl MailBackend for ImapBackend {
                     let mut envelopes = self.fetch_envelope_set(folder, &set, false).await?;
                     out.append(&mut envelopes);
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_flags(&mut self, folder: &str, uid_range: UidRange) -> Result<Vec<FlagFetch>> {
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut_owned()?;
+        session
+            .select(folder)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for chunk in uid_range.split() {
+            let set = chunk.to_imap_set();
+            if set.is_empty() {
+                continue;
+            }
+            let stream = session
+                .uid_fetch(set, "(UID FLAGS)")
+                .await
+                .map_err(|e| NetError::Protocol(e.to_string()))?;
+            let fetches: Vec<Fetch> = stream
+                .try_collect()
+                .await
+                .map_err(|e| NetError::Protocol(e.to_string()))?;
+            for f in &fetches {
+                let Some(uid) = f.uid else { continue; };
+                let flags: Vec<Flag> = f.flags().filter_map(|fl| convert_flag(&fl)).collect();
+                out.push(FlagFetch { uid, flags });
             }
         }
         Ok(out)
@@ -1169,7 +1201,11 @@ mod fetch_recovery_tests {
             } else if command.starts_with("SELECT") {
                 format!("{tag} OK [READ-WRITE] SELECT completed\r\n")
             } else if command.starts_with("UID FETCH") {
-                if connection == 0 {
+                if command.contains("(UID FLAGS)") {
+                    format!(
+                        "* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged))\r\n{tag} OK UID FETCH completed\r\n"
+                    )
+                } else if connection == 0 {
                     // Malformed nested BODYSTRUCTURE like Gmail returns for
                     // some legacy messages; async-imap's parser fails here.
                     let mut r = String::from(
@@ -1237,6 +1273,32 @@ mod fetch_recovery_tests {
         assert_eq!(envelopes[0].uid, 1);
         assert_eq!(envelopes[0].headers.subject, "hi");
         assert!(retried.load(Ordering::SeqCst));
+        let _ = backend.disconnect().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_flags_returns_uid_flags() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let retried = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(mock_imap_server(listener, Arc::clone(&retried)));
+
+        let provider: PasswordProvider = Arc::new(|_| Some("pass".into()));
+        let mut backend = ImapBackend::new(test_account(port), provider);
+        backend.connect().await.unwrap();
+        let flags = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.fetch_flags("INBOX", UidRange::Range(1, 10)),
+        )
+        .await
+        .expect("flags fetch timed out")
+        .expect("flags fetch should succeed");
+
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].uid, 1);
+        assert!(flags[0].flags.contains(&Flag::Seen));
+        assert!(flags[0].flags.contains(&Flag::Flagged));
         let _ = backend.disconnect().await;
         server.abort();
     }

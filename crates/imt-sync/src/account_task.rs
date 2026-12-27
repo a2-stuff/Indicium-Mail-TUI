@@ -1,6 +1,7 @@
 //! Per-account async worker loop.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -111,8 +112,15 @@ pub(crate) async fn persist_envelopes(
     Ok(())
 }
 
+/// Error from envelope sync; keeps cancellation distinct from real failures.
+pub(crate) enum EnvelopeSyncError {
+    Cancelled,
+    Other(String),
+}
+
 /// Fetch `range` in bounded chunks and persist each chunk as soon as it
-/// arrives. Returns the total number of envelopes processed.
+/// arrives. Returns the total number of envelopes processed. When `cancelled`
+/// is set, the loop stops between chunks and returns `Cancelled`.
 pub(crate) async fn fetch_and_persist_envelopes(
     db: &Db,
     tx: &mpsc::UnboundedSender<SyncEvent>,
@@ -121,21 +129,76 @@ pub(crate) async fn fetch_and_persist_envelopes(
     folder_id: FolderId,
     folder_path: &str,
     range: UidRange,
-) -> std::result::Result<usize, String> {
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<usize, EnvelopeSyncError> {
     let mut existing_ids = MessageRepo::new(db.pool())
         .uid_ids_by_folder(folder_id)
         .await
-        .map_err(|e| format!("load existing uids: {}", e))?;
+        .map_err(|e| EnvelopeSyncError::Other(format!("load existing uids: {}", e)))?;
     let mut total = 0;
     for chunk in range.split() {
+        if cancelled.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err(EnvelopeSyncError::Cancelled);
+        }
         let envelopes = backend
             .fetch_envelopes(folder_path, chunk)
             .await
-            .map_err(|e| format!("fetch envelopes: {}", e))?;
+            .map_err(|e| EnvelopeSyncError::Other(format!("fetch envelopes: {}", e)))?;
         total += envelopes.len();
-        persist_envelopes(db, tx, account_id, folder_id, &mut existing_ids, envelopes).await?;
+        persist_envelopes(db, tx, account_id, folder_id, &mut existing_ids, envelopes)
+            .await
+            .map_err(EnvelopeSyncError::Other)?;
     }
     Ok(total)
+}
+
+/// Refresh flags of existing messages in `range` via a lightweight
+/// `UID FETCH (UID FLAGS)` and emit `MessageFlagsChanged` only for messages
+/// whose flags actually changed.
+pub(crate) async fn refresh_folder_flags(
+    db: &Db,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+    backend: &mut dyn MailBackend,
+    folder_id: FolderId,
+    folder_path: &str,
+    range: UidRange,
+) -> std::result::Result<(), String> {
+    let msg_repo = MessageRepo::new(db.pool());
+    let mut existing = msg_repo
+        .uid_id_and_flags_by_folder(folder_id)
+        .await
+        .map_err(|e| format!("load existing flags: {}", e))?;
+    let fetched = backend
+        .fetch_flags(folder_path, range)
+        .await
+        .map_err(|e| format!("fetch flags: {}", e))?;
+    let mut updates = Vec::new();
+    let mut events = Vec::new();
+    for ff in fetched {
+        let uid = Uid(ff.uid);
+        if let Some((message_id, previous)) = existing.get_mut(&uid) {
+            if !same_flags(previous, &ff.flags) {
+                *previous = ff.flags.clone();
+                updates.push((*message_id, ff.flags.clone()));
+                events.push((*message_id, ff.flags));
+            }
+        }
+    }
+    if !updates.is_empty() {
+        msg_repo
+            .update_flags_batch(&updates)
+            .await
+            .map_err(|e| format!("update flags: {}", e))?;
+        for (message_id, flags) in events {
+            let _ = tx.send(SyncEvent::MessageFlagsChanged { message_id, flags });
+        }
+    }
+    Ok(())
+}
+
+/// Compare flag sets ignoring server ordering.
+fn same_flags(a: &[Flag], b: &[Flag]) -> bool {
+    a.len() == b.len() && a.iter().all(|flag| b.contains(flag))
 }
 
 /// Whether a server folder is excluded by the configured skip list
@@ -156,6 +219,8 @@ pub struct AccountTaskCtx {
     pub account: Account,
     /// Folder paths excluded from sync (and hidden from the folder list).
     pub skip_folders: Arc<Vec<String>>,
+    /// Persistent cancellation flag checked between envelope chunks.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 /// Run the per-account loop until cancelled.
@@ -176,6 +241,9 @@ pub async fn run(ctx: AccountTaskCtx) {
                     account_id: ctx.account.id,
                     reason: msg,
                 });
+                if ctx.cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
                 let sleep = Duration::from_secs(backoff);
                 select! {
                     _ = ctx.cancel.notified() => return,
@@ -231,21 +299,28 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
     let folders = sync_folder_list(ctx, backend.as_mut()).await?;
 
     for f in &folders {
-        if ctx.cancel.notified_now() {
+        if ctx.cancelled.load(Ordering::SeqCst) {
             return Err(SyncErrorReason::Cancelled);
         }
-        if let Err(e) = sync_one_folder(ctx, backend.as_mut(), f).await {
-            warn!(target: "imt-sync::account_task", "folder sync {}: {}", f.path, e);
-            let _ = ctx.tx.send(SyncEvent::Error {
-                account_id: Some(ctx.account.id),
-                message: format!("folder {}: {}", f.path, e),
-            });
-            // A protocol/parse failure can leave unread data on the session
-            // and poison later SELECT/IDLE calls. Start the next folder on a
-            // fresh connection instead of cascading errors through the rest
-            // of the list.
-            reconnect_backend(backend.as_mut()).await?;
+        match sync_one_folder(ctx, backend.as_mut(), f).await {
+            Ok(()) => {}
+            Err(SyncErrorReason::Cancelled) => return Err(SyncErrorReason::Cancelled),
+            Err(e) => {
+                warn!(target: "imt-sync::account_task", "folder sync {}: {}", f.path, e);
+                let _ = ctx.tx.send(SyncEvent::Error {
+                    account_id: Some(ctx.account.id),
+                    message: format!("folder {}: {}", f.path, e),
+                });
+                // A protocol/parse failure can leave unread data on the session
+                // and poison later SELECT/IDLE calls. Start the next folder on a
+                // fresh connection instead of cascading errors through the rest
+                // of the list.
+                reconnect_backend(backend.as_mut()).await?;
+            }
         }
+    }
+    if ctx.cancelled.load(Ordering::SeqCst) {
+        return Err(SyncErrorReason::Cancelled);
     }
 
     let inbox_path = folders
@@ -271,6 +346,10 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
         .map_err(|e| SyncErrorReason::Other(format!("idle: {}", e)))?;
 
     loop {
+        if ctx.cancelled.load(Ordering::SeqCst) {
+            let _ = idle.done().await;
+            return Err(SyncErrorReason::Cancelled);
+        }
         select! {
             _ = ctx.cancel.notified() => {
                 let _ = idle.done().await;
@@ -282,11 +361,17 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
                         let _ = idle.done().await;
                         let folders = sync_folder_list(ctx, backend.as_mut()).await?;
                         if let Some(folder) = folders.iter().find(|f| f.path == inbox_path) {
-                            if let Err(e) = sync_one_folder(ctx, backend.as_mut(), folder).await {
-                                let _ = ctx.tx.send(SyncEvent::Error {
-                                    account_id: Some(ctx.account.id),
-                                    message: format!("re-sync {}: {}", folder.path, e),
-                                });
+                            match sync_one_folder(ctx, backend.as_mut(), folder).await {
+                                Ok(()) => {}
+                                Err(SyncErrorReason::Cancelled) => {
+                                    return Err(SyncErrorReason::Cancelled);
+                                }
+                                Err(e) => {
+                                    let _ = ctx.tx.send(SyncEvent::Error {
+                                        account_id: Some(ctx.account.id),
+                                        message: format!("re-sync {}: {}", folder.path, e),
+                                    });
+                                }
                             }
                         }
                         idle = backend
@@ -437,9 +522,13 @@ async fn sync_one_folder(
         folder.id,
         &folder.path,
         range,
+        Some(ctx.cancelled.as_ref()),
     )
     .await
-    .map_err(SyncErrorReason::Other)?;
+    .map_err(|e| match e {
+        EnvelopeSyncError::Cancelled => SyncErrorReason::Cancelled,
+        EnvelopeSyncError::Other(msg) => SyncErrorReason::Other(msg),
+    })?;
     info!(
         target: "imt-sync::account_task",
         folder = %folder.path,
@@ -473,19 +562,6 @@ async fn sync_one_folder(
     Ok(())
 }
 
-/// Helper trait to peek at `Notify` non-blockingly. Always returns false here
-/// because `Notify` does not expose a non-blocking check; this is a placeholder
-/// kept so the loop reads naturally and reserves a future enhancement point.
-trait NotifyPeek {
-    fn notified_now(&self) -> bool;
-}
-
-impl NotifyPeek for Notify {
-    fn notified_now(&self) -> bool {
-        false
-    }
-}
-
 #[allow(dead_code)]
 fn _force_use_unused_imports(
     _: &Address,
@@ -499,7 +575,8 @@ fn _force_use_unused_imports(
 
 #[cfg(test)]
 mod skip_tests {
-    use super::is_folder_skipped;
+    use super::{is_folder_skipped, same_flags};
+    use imt_core::Flag;
 
     #[test]
     fn skip_folder_is_case_insensitive_exact_match() {
@@ -509,5 +586,12 @@ mod skip_tests {
         assert!(!is_folder_skipped("[Gmail]/All Mail/sub", &skip));
         assert!(!is_folder_skipped("INBOX", &skip));
         assert!(!is_folder_skipped("INBOX", &[]));
+    }
+
+    #[test]
+    fn flag_comparison_ignores_order() {
+        assert!(same_flags(&[Flag::Seen, Flag::Flagged], &[Flag::Flagged, Flag::Seen]));
+        assert!(!same_flags(&[Flag::Seen], &[Flag::Seen, Flag::Flagged]));
+        assert!(!same_flags(&[Flag::Seen], &[Flag::Flagged]));
     }
 }

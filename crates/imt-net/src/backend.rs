@@ -128,6 +128,16 @@ pub struct EnvelopeFetch {
     pub has_attachments: bool,
 }
 
+/// Flag-only fetch result used to refresh existing messages without
+/// re-downloading headers or BODYSTRUCTURE.
+#[derive(Debug, Clone)]
+pub struct FlagFetch {
+    /// Server-assigned UID.
+    pub uid: u32,
+    /// Flags currently set on the message.
+    pub flags: Vec<Flag>,
+}
+
 /// Push notification produced while a backend is in IDLE.
 #[derive(Debug, Clone)]
 pub enum IdleEvent {
@@ -186,6 +196,17 @@ pub trait MailBackend: Send {
         folder: &str,
         uid_range: UidRange,
     ) -> Result<Vec<EnvelopeFetch>>;
+
+    /// Fetch only flags for the given UID range. Used for lightweight
+    /// refresh of existing messages; backends without server-side flags
+    /// (POP3) return an empty list.
+    async fn fetch_flags(
+        &mut self,
+        _folder: &str,
+        _uid_range: UidRange,
+    ) -> Result<Vec<FlagFetch>> {
+        Ok(Vec::new())
+    }
 
     /// Fetch and parse the full body of a single message.
     async fn fetch_body(&mut self, folder: &str, uid: u32) -> Result<MessageBody>;

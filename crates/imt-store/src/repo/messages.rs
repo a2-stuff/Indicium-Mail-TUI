@@ -130,6 +130,47 @@ impl<'a> MessageRepo<'a> {
         Ok(out)
     }
 
+    /// Map UID -> (message id, flags) for lightweight flag refresh.
+    pub async fn uid_id_and_flags_by_folder(
+        &self,
+        folder_id: FolderId,
+    ) -> Result<HashMap<Uid, (MessageId, Vec<Flag>)>> {
+        let folder_bytes = uuid_bytes(&folder_id.0);
+        let rows = sqlx::query("SELECT uid, id, flags_json FROM messages WHERE folder_id = ?1")
+            .bind(&folder_bytes)
+            .fetch_all(self.0)
+            .await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let uid: i64 = row.try_get("uid")?;
+            let id: Vec<u8> = row.try_get("id")?;
+            let flags_json: String = row.try_get("flags_json")?;
+            let uuid = uuid_from_slice(&id).map_err(|e| StoreError::Other(e.to_string()))?;
+            let flags: Vec<Flag> = serde_json::from_str(&flags_json)?;
+            out.insert(Uid(uid as u32), (MessageId(uuid), flags));
+        }
+        Ok(out)
+    }
+
+    /// Persist flag updates for several messages in one transaction.
+    pub async fn update_flags_batch(&self, updates: &[(MessageId, Vec<Flag>)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.0.begin().await?;
+        for (id, flags) in updates {
+            let id_bytes = uuid_bytes(&id.0);
+            let flags_json = serde_json::to_string(flags)?;
+            sqlx::query("UPDATE messages SET flags_json = ?1 WHERE id = ?2")
+                .bind(&flags_json)
+                .bind(&id_bytes)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Persist the decoded body for a message.
     pub async fn set_body(&self, id: MessageId, body: &MessageBody) -> Result<()> {
         let id_bytes = uuid_bytes(&id.0);
@@ -452,6 +493,18 @@ mod has_attachments_tests {
         assert_eq!(got.id, m2.id);
         assert_eq!(got.headers.subject, "updated");
         assert!(got.has_attachments);
+
+        // Lightweight flag refresh reads current flags and persists changes in batch.
+        let flags_map = mrepo.uid_id_and_flags_by_folder(fld.id).await.unwrap();
+        assert_eq!(flags_map.get(&Uid(1)).map(|(_, f)| f.clone()), Some(vec![Flag::Seen]));
+        mrepo
+            .update_flags_batch(&[(m1.id, vec![Flag::Seen, Flag::Flagged])])
+            .await
+            .unwrap();
+        let got = mrepo.get_by_uid(fld.id, Uid(1)).await.unwrap();
+        assert!(got.flags.contains(&Flag::Flagged));
+        let flags_map = mrepo.uid_id_and_flags_by_folder(fld.id).await.unwrap();
+        assert!(flags_map.get(&Uid(1)).unwrap().1.contains(&Flag::Flagged));
 
         let _ = std::fs::remove_file(&path);
     }

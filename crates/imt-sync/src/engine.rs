@@ -1,6 +1,7 @@
 //! Public sync engine: owns per-account workers and exposes commands.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -16,7 +17,10 @@ use imt_net::smtp::{BuildDraft, DraftAttachmentRef};
 use imt_net::{build_rfc822, SmtpSender};
 use imt_store::{secrets, AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo};
 
-use crate::account_task::{fetch_and_persist_envelopes, run as run_account_task, AccountTaskCtx};
+use crate::account_task::{
+    fetch_and_persist_envelopes, refresh_folder_flags, run as run_account_task, AccountTaskCtx,
+    EnvelopeSyncError,
+};
 use crate::error::{Result, SyncError};
 use crate::password::{delete_all, imap_provider_for, smtp_provider_for, store_password};
 
@@ -42,7 +46,15 @@ pub struct SyncOptions {
 /// Handle for a running per-account worker.
 struct AccountTask {
     cancel: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+}
+
+impl AccountTask {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel.notify_waiters();
+    }
 }
 
 /// Sync engine: owns DB, event channel, and per-account worker tasks.
@@ -115,7 +127,7 @@ impl SyncEngine {
             secrets::store(account.id, "smtp_password", &p);
         }
         if let Some(prev) = self.tasks.lock().await.remove(&account.id) {
-            prev.cancel.notify_waiters();
+            prev.cancel();
             let _ = prev.handle.await;
         }
         self.spawn_task(account).await;
@@ -125,7 +137,7 @@ impl SyncEngine {
     /// Cancel an account's worker (if any), delete its row from the store, and clear secrets.
     pub async fn remove_account(&self, id: AccountId) -> Result<()> {
         if let Some(task) = self.tasks.lock().await.remove(&id) {
-            task.cancel.notify_waiters();
+            task.cancel();
             let _ = task.handle.await;
         }
         delete_all(id);
@@ -160,7 +172,8 @@ impl SyncEngine {
         let needs_full_resync =
             folder.uid_validity != 0 && folder.uid_validity != state.uid_validity;
         let last_uid_next = folder.uid_next;
-        let range = if needs_full_resync || need_attachment_scan || last_uid_next == 0 {
+        let full_rescan = needs_full_resync || need_attachment_scan || last_uid_next == 0;
+        let range = if full_rescan {
             if state.uid_next > 1 {
                 imt_net::backend::UidRange::Range(1, state.uid_next.saturating_sub(1))
             } else {
@@ -172,7 +185,34 @@ impl SyncEngine {
                 state.uid_next.saturating_sub(1).max(last_uid_next),
             )
         } else {
-            // Nothing new since the last sync - don't re-fetch the whole folder.
+            // Nothing new: refresh flags/counts of existing messages without
+            // re-downloading headers or BODYSTRUCTURE.
+            if last_uid_next > 1 {
+                refresh_folder_flags(
+                    self.db.as_ref(),
+                    &self.tx,
+                    backend.as_mut(),
+                    folder_id,
+                    &folder.path,
+                    imt_net::backend::UidRange::Range(1, last_uid_next.saturating_sub(1)),
+                )
+                .await
+                .map_err(SyncError::Other)?;
+            }
+            let folder_repo = FolderRepo::new(self.db.pool());
+            let updated = imt_core::Folder {
+                uid_validity: state.uid_validity,
+                uid_next: state.uid_next,
+                message_count: state.exists,
+                unread_count: state.unseen,
+                ..folder.clone()
+            };
+            folder_repo.upsert(&updated).await?;
+            let _ = self.tx.send(SyncEvent::FolderCountsChanged {
+                folder_id,
+                total: state.exists,
+                unread: state.unseen,
+            });
             let _ = self.tx.send(SyncEvent::SyncFinished {
                 account_id: account,
                 folder_id: Some(folder_id),
@@ -189,9 +229,28 @@ impl SyncEngine {
             folder_id,
             &folder.path,
             range,
+            None,
         )
         .await
-        .map_err(SyncError::Other)?;
+        .map_err(|e| match e {
+            EnvelopeSyncError::Cancelled => SyncError::Cancelled,
+            EnvelopeSyncError::Other(msg) => SyncError::Other(msg),
+        })?;
+
+        // New messages were fetched above; existing messages still need their
+        // flags refreshed on an explicit/auto refresh.
+        if !full_rescan && last_uid_next > 1 {
+            refresh_folder_flags(
+                self.db.as_ref(),
+                &self.tx,
+                backend.as_mut(),
+                folder_id,
+                &folder.path,
+                imt_net::backend::UidRange::Range(1, last_uid_next.saturating_sub(1)),
+            )
+            .await
+            .map_err(SyncError::Other)?;
+        }
 
         let folder_repo = FolderRepo::new(self.db.pool());
         let updated = imt_core::Folder {
@@ -639,7 +698,7 @@ impl SyncEngine {
     pub async fn shutdown(&self) -> Result<()> {
         let mut tasks = self.tasks.lock().await;
         for (_, t) in tasks.drain() {
-            t.cancel.notify_waiters();
+            t.cancel();
             let _ = t.handle.await;
         }
         Ok(())
@@ -647,12 +706,14 @@ impl SyncEngine {
 
     async fn spawn_task(&self, account: Account) {
         let cancel = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
         let ctx = AccountTaskCtx {
             db: Arc::clone(&self.db),
             tx: self.tx.clone(),
             cancel: Arc::clone(&cancel),
             account: account.clone(),
             skip_folders: Arc::clone(&self.skip_folders),
+            cancelled: Arc::clone(&cancelled),
         };
         let id = account.id;
         let handle = tokio::spawn(async move { run_account_task(ctx).await });
@@ -661,10 +722,11 @@ impl SyncEngine {
             id,
             AccountTask {
                 cancel: Arc::clone(&cancel),
+                cancelled,
                 handle,
             },
         ) {
-            prev.cancel.notify_waiters();
+            prev.cancel();
             let _ = prev.handle.await;
         }
     }
