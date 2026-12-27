@@ -1,6 +1,7 @@
 //! Public sync engine: owns per-account workers and exposes commands.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -16,7 +17,10 @@ use imt_net::smtp::{BuildDraft, DraftAttachmentRef};
 use imt_net::{build_rfc822, SmtpSender};
 use imt_store::{secrets, AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo};
 
-use crate::account_task::{run as run_account_task, AccountTaskCtx};
+use crate::account_task::{
+    fetch_and_persist_envelopes, refresh_folder_flags, run as run_account_task, AccountTaskCtx,
+    EnvelopeSyncError,
+};
 use crate::error::{Result, SyncError};
 use crate::password::{delete_all, imap_provider_for, smtp_provider_for, store_password};
 
@@ -31,10 +35,28 @@ pub struct OAuthExchange {
     pub redirect_uri: String,
 }
 
+/// Options controlling sync behaviour.
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    /// Case-insensitive folder paths excluded from sync. Useful for Gmail's
+    /// virtual/duplicate folders such as `[Gmail]/All Mail`.
+    pub skip_folders: Vec<String>,
+}
+
 /// Handle for a running per-account worker.
 struct AccountTask {
     cancel: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+}
+
+impl AccountTask {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        // notify_one stores a permit if the worker is not currently waiting,
+        // closing the check-then-wait race with the AtomicBool flag.
+        self.cancel.notify_one();
+    }
 }
 
 /// Sync engine: owns DB, event channel, and per-account worker tasks.
@@ -42,16 +64,26 @@ pub struct SyncEngine {
     db: Arc<Db>,
     tx: mpsc::UnboundedSender<SyncEvent>,
     tasks: Arc<Mutex<HashMap<AccountId, AccountTask>>>,
+    skip_folders: Arc<Vec<String>>,
 }
 
 impl SyncEngine {
     /// Construct a new engine and return it together with the event receiver.
     pub fn new(db: Arc<Db>) -> (Self, mpsc::UnboundedReceiver<SyncEvent>) {
+        Self::with_options(db, SyncOptions::default())
+    }
+
+    /// Construct an engine with explicit sync options.
+    pub fn with_options(
+        db: Arc<Db>,
+        options: SyncOptions,
+    ) -> (Self, mpsc::UnboundedReceiver<SyncEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let engine = Self {
             db,
             tx,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            skip_folders: Arc::new(options.skip_folders),
         };
         (engine, rx)
     }
@@ -97,7 +129,7 @@ impl SyncEngine {
             secrets::store(account.id, "smtp_password", &p);
         }
         if let Some(prev) = self.tasks.lock().await.remove(&account.id) {
-            prev.cancel.notify_waiters();
+            prev.cancel();
             let _ = prev.handle.await;
         }
         self.spawn_task(account).await;
@@ -107,7 +139,7 @@ impl SyncEngine {
     /// Cancel an account's worker (if any), delete its row from the store, and clear secrets.
     pub async fn remove_account(&self, id: AccountId) -> Result<()> {
         if let Some(task) = self.tasks.lock().await.remove(&id) {
-            task.cancel.notify_waiters();
+            task.cancel();
             let _ = task.handle.await;
         }
         delete_all(id);
@@ -119,6 +151,9 @@ impl SyncEngine {
     pub async fn sync_folder(&self, account: AccountId, folder_id: FolderId) -> Result<()> {
         let acc = AccountRepo::new(self.db.pool()).get(account).await?;
         let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        if crate::account_task::is_folder_skipped(&folder.path, &self.skip_folders) {
+            return Ok(());
+        }
 
         let provider = imap_provider_for(&acc);
         let mut backend = crate::backend::make_backend(&acc, provider);
@@ -136,55 +171,87 @@ impl SyncEngine {
             .attachments_scanned(folder_id)
             .await
             .unwrap_or(false);
+        let needs_full_resync =
+            folder.uid_validity != 0 && folder.uid_validity != state.uid_validity;
         let last_uid_next = folder.uid_next;
-        let range = if need_attachment_scan || last_uid_next == 0 || state.uid_next <= last_uid_next {
-            imt_net::backend::UidRange::All
-        } else {
+        let full_rescan = needs_full_resync || need_attachment_scan || last_uid_next == 0;
+        let range = if full_rescan {
+            if state.uid_next > 1 {
+                imt_net::backend::UidRange::Range(1, state.uid_next.saturating_sub(1))
+            } else {
+                imt_net::backend::UidRange::All
+            }
+        } else if state.uid_next > last_uid_next {
             imt_net::backend::UidRange::Range(
                 last_uid_next,
                 state.uid_next.saturating_sub(1).max(last_uid_next),
             )
+        } else {
+            // Nothing new: refresh flags/counts of existing messages without
+            // re-downloading headers or BODYSTRUCTURE.
+            if last_uid_next > 1 {
+                refresh_folder_flags(
+                    self.db.as_ref(),
+                    &self.tx,
+                    backend.as_mut(),
+                    folder_id,
+                    &folder.path,
+                    imt_net::backend::UidRange::Range(1, last_uid_next.saturating_sub(1)),
+                )
+                .await
+                .map_err(SyncError::Other)?;
+            }
+            let folder_repo = FolderRepo::new(self.db.pool());
+            let updated = imt_core::Folder {
+                uid_validity: state.uid_validity,
+                uid_next: state.uid_next,
+                message_count: state.exists,
+                unread_count: state.unseen,
+                ..folder.clone()
+            };
+            folder_repo.upsert(&updated).await?;
+            let _ = self.tx.send(SyncEvent::FolderCountsChanged {
+                folder_id,
+                total: state.exists,
+                unread: state.unseen,
+            });
+            let _ = self.tx.send(SyncEvent::SyncFinished {
+                account_id: account,
+                folder_id: Some(folder_id),
+            });
+            let _ = backend.disconnect().await;
+            return Ok(());
         };
 
-        let envelopes = backend.fetch_envelopes(&folder.path, range).await?;
-        let msg_repo = MessageRepo::new(self.db.pool());
-        for env in envelopes {
-            let existing = msg_repo
-                .get_by_uid(folder_id, Uid(env.uid))
-                .await
-                .ok();
-            let message = match existing {
-                Some(mut m) => {
-                    m.flags = env.flags.clone();
-                    m.headers = env.headers.clone();
-                    m.size = env.size;
-                    m.internal_date = env.internal_date;
-                    // Keep a known-true (from a fetched body) but let the header
-                    // heuristic light it up before the body is fetched.
-                    m.has_attachments = m.has_attachments || env.has_attachments;
-                    m
-                }
-                None => Message {
-                    id: MessageId::new(),
-                    account_id: account,
-                    folder_id,
-                    thread_id: None,
-                    uid: Uid(env.uid),
-                    snippet: crate::snippet::make_snippet(&env.headers.subject, 256),
-                    headers: env.headers,
-                    flags: env.flags,
-                    size: env.size,
-                    body: None,
-                    has_attachments: env.has_attachments,
-                    internal_date: env.internal_date,
-                },
-            };
-            let id = message.id;
-            msg_repo.upsert_envelope(&message).await?;
-            let _ = self.tx.send(SyncEvent::MessageAdded {
+        fetch_and_persist_envelopes(
+            self.db.as_ref(),
+            &self.tx,
+            backend.as_mut(),
+            account,
+            folder_id,
+            &folder.path,
+            range,
+            None,
+        )
+        .await
+        .map_err(|e| match e {
+            EnvelopeSyncError::Cancelled => SyncError::Cancelled,
+            EnvelopeSyncError::Other(msg) => SyncError::Other(msg),
+        })?;
+
+        // New messages were fetched above; existing messages still need their
+        // flags refreshed on an explicit/auto refresh.
+        if !full_rescan && last_uid_next > 1 {
+            refresh_folder_flags(
+                self.db.as_ref(),
+                &self.tx,
+                backend.as_mut(),
                 folder_id,
-                message_id: id,
-            });
+                &folder.path,
+                imt_net::backend::UidRange::Range(1, last_uid_next.saturating_sub(1)),
+            )
+            .await
+            .map_err(SyncError::Other)?;
         }
 
         let folder_repo = FolderRepo::new(self.db.pool());
@@ -223,7 +290,40 @@ impl SyncEngine {
         let provider = imap_provider_for(&acc);
         let mut backend = crate::backend::make_backend(&acc, provider);
         backend.connect().await?;
-        let body = backend.fetch_body(&folder.path, msg.uid.0).await?;
+        let body = match backend.fetch_body(&folder.path, msg.uid.0).await {
+            Ok(body) => body,
+            Err(imt_net::NetError::NotFound(_)) => {
+                let _ = backend.disconnect().await;
+                match msg_repo.delete_by_uid(msg.folder_id, msg.uid).await {
+                    Ok(()) => {
+                        let _ = self.tx.send(SyncEvent::MessageRemoved {
+                            folder_id: msg.folder_id,
+                            uid: msg.uid,
+                        });
+                        return Err(SyncError::Other(format!(
+                            "message uid {} no longer exists on the server; removed from local cache",
+                            msg.uid.0
+                        )));
+                    }
+                    Err(e) => {
+                        warn!(
+                            target: "imt-sync::engine",
+                            "removing stale message uid {} failed: {}",
+                            msg.uid.0,
+                            e
+                        );
+                        return Err(SyncError::Other(format!(
+                            "message uid {} no longer exists on the server; failed to remove local copy: {}",
+                            msg.uid.0, e
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = backend.disconnect().await;
+                return Err(e.into());
+            }
+        };
         msg_repo.set_body(message_id, &body).await?;
         let _ = self.tx.send(SyncEvent::MessageBodyFetched { message_id });
 
@@ -633,7 +733,7 @@ impl SyncEngine {
     pub async fn shutdown(&self) -> Result<()> {
         let mut tasks = self.tasks.lock().await;
         for (_, t) in tasks.drain() {
-            t.cancel.notify_waiters();
+            t.cancel();
             let _ = t.handle.await;
         }
         Ok(())
@@ -641,11 +741,14 @@ impl SyncEngine {
 
     async fn spawn_task(&self, account: Account) {
         let cancel = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
         let ctx = AccountTaskCtx {
             db: Arc::clone(&self.db),
             tx: self.tx.clone(),
             cancel: Arc::clone(&cancel),
             account: account.clone(),
+            skip_folders: Arc::clone(&self.skip_folders),
+            cancelled: Arc::clone(&cancelled),
         };
         let id = account.id;
         let handle = tokio::spawn(async move { run_account_task(ctx).await });
@@ -654,10 +757,11 @@ impl SyncEngine {
             id,
             AccountTask {
                 cancel: Arc::clone(&cancel),
+                cancelled,
                 handle,
             },
         ) {
-            prev.cancel.notify_waiters();
+            prev.cancel();
             let _ = prev.handle.await;
         }
     }

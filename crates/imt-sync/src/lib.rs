@@ -10,6 +10,6 @@ pub mod password;
 pub mod snippet;
 
 pub use backend::make_backend;
-pub use engine::SyncEngine;
+pub use engine::{SyncEngine, SyncOptions};
 pub use error::{Result, SyncError};
 pub use snippet::make_snippet;

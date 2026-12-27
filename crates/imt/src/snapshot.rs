@@ -1,7 +1,7 @@
 //! In-memory snapshot of mail state, refreshed from `SyncEvent`s and
 //! initial loads from the store. Provides O(1) sync reads for the TUI.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -9,7 +9,7 @@ use anyhow::Result;
 use imt_core::{
     Account, AccountId, Draft, Flag, Folder, FolderId, Message, MessageBody, MessageId, SyncEvent,
 };
-use imt_store::{AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo};
+use imt_store::{AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo, StoreError};
 use lru::LruCache;
 
 /// Read-only snapshot of mail state, shared with the TUI.
@@ -138,6 +138,15 @@ impl Snapshot {
                 let folders = FolderRepo::new(pool).list_by_account(*account_id).await?;
                 self.write(|s| {
                     s.folders_by_account.insert(*account_id, folders);
+                    // Drop cached messages for folders removed from the server
+                    // or excluded via skip_folders.
+                    let valid: HashSet<FolderId> = s
+                        .folders_by_account
+                        .values()
+                        .flatten()
+                        .map(|f| f.id)
+                        .collect();
+                    s.messages_by_folder.retain(|id, _| valid.contains(id));
                 });
             }
             SyncEvent::FolderCountsChanged { folder_id, total, unread } => {
@@ -151,24 +160,38 @@ impl Snapshot {
                 });
             }
             SyncEvent::MessageAdded { folder_id, message_id } => {
-                let msgs = MessageRepo::new(pool).list_by_folder(*folder_id, 500, 0).await?;
-                // Notify if this is an inbox folder and the message is new (not Seen).
-                if let Some(msg) = msgs.iter().find(|m| m.id == *message_id) {
-                    let is_inbox = self.read(|s| {
-                        s.folders_by_account.values().any(|fs| {
-                            fs.iter().any(|f| f.id == *folder_id && f.role == imt_core::FolderRole::Inbox)
-                        })
-                    });
-                    if is_inbox && !msg.flags.contains(&imt_core::Flag::Seen) {
-                        let from = msg.headers.from.first()
-                            .map(|a| a.format())
-                            .unwrap_or_else(|| "Unknown".into());
-                        self.push_notification(format!("New mail from {}:\n{}", from, msg.headers.subject));
-                    }
-                }
-                self.write(|s| {
-                    s.messages_by_folder.insert(*folder_id, msgs);
+                // Update just this message instead of re-reading the 500-row
+                // window for every event: an initial sync emits one event per
+                // message, so a full-window query here is O(messages * 500).
+                let msg = match MessageRepo::new(pool).get(*message_id).await {
+                    Ok(msg) => msg,
+                    Err(StoreError::NotFound) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                let is_inbox = self.read(|s| {
+                    s.folders_by_account.values().any(|fs| {
+                        fs.iter().any(|f| f.id == *folder_id && f.role == imt_core::FolderRole::Inbox)
+                    })
                 });
+                let visible = self.write(|s| {
+                    let msgs = s.messages_by_folder.entry(*folder_id).or_default();
+                    if let Some(pos) = msgs.iter().position(|m| m.id == *message_id) {
+                        msgs.remove(pos);
+                    }
+                    insert_message_sorted(msgs, msg.clone());
+                    // Keep the same window size as the DB-backed loader.
+                    if msgs.len() > 500 {
+                        msgs.truncate(500);
+                    }
+                    msgs.iter().any(|m| m.id == *message_id)
+                });
+                // Notify if this is an inbox folder and the message is new (not Seen).
+                if visible && is_inbox && !msg.flags.contains(&imt_core::Flag::Seen) {
+                    let from = msg.headers.from.first()
+                        .map(|a| a.format())
+                        .unwrap_or_else(|| "Unknown".into());
+                    self.push_notification(format!("New mail from {}:\n{}", from, msg.headers.subject));
+                }
             }
             SyncEvent::MessageRemoved { folder_id, .. } => {
                 let msgs = MessageRepo::new(pool).list_by_folder(*folder_id, 500, 0).await?;
@@ -215,5 +238,131 @@ impl Snapshot {
             s.accounts.push(account);
             s.accounts.sort_by_key(|a| a.order);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use imt_core::{
+        Account, Address, AuthMethod, FolderRole, ImapConfig, Message, MessageHeaders,
+        SmtpConfig, Tls, Uid,
+    };
+
+    #[tokio::test]
+    async fn message_added_updates_single_message_in_snapshot() {
+        let path = std::env::temp_dir().join(format!(
+            "imt-snapshot-test-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Db::open(&path).await.unwrap();
+        let auth = AuthMethod::Password { username: "me@example.com".into() };
+        let acc = Account {
+            id: AccountId::new(),
+            display_name: "Me".into(),
+            address: Address::named("Me", "me@example.com"),
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+                protocol: Default::default(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        };
+        let folder = Folder {
+            id: FolderId::new(),
+            account_id: acc.id,
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: 1,
+            uid_next: 2,
+            message_count: 0,
+            unread_count: 0,
+        };
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&folder).await.unwrap();
+
+        let snapshot = Snapshot::new();
+        snapshot.hydrate_from_db(&db).await.unwrap();
+
+        let msg = Message {
+            id: MessageId::new(),
+            account_id: acc.id,
+            folder_id: folder.id,
+            thread_id: None,
+            uid: Uid(1),
+            headers: MessageHeaders {
+                rfc_message_id: Some("<1@x>".into()),
+                in_reply_to: None,
+                references: vec![],
+                from: vec![Address::new("sender@example.com")],
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                subject: "hello".into(),
+                date: Utc::now(),
+            },
+            flags: vec![],
+            size: 10,
+            body: None,
+            has_attachments: false,
+            snippet: "hello".into(),
+            internal_date: Utc::now(),
+        };
+        MessageRepo::new(db.pool()).upsert_envelope(&msg).await.unwrap();
+        snapshot
+            .apply_event(
+                &db,
+                &SyncEvent::MessageAdded {
+                    folder_id: folder.id,
+                    message_id: msg.id,
+                },
+            )
+            .await
+            .unwrap();
+        let got = snapshot.read(|s| s.messages_by_folder.get(&folder.id).cloned().unwrap());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, msg.id);
+
+        // Re-emitting for the same message replaces it instead of duplicating.
+        snapshot
+            .apply_event(
+                &db,
+                &SyncEvent::MessageAdded {
+                    folder_id: folder.id,
+                    message_id: msg.id,
+                },
+            )
+            .await
+            .unwrap();
+        let got = snapshot.read(|s| s.messages_by_folder.get(&folder.id).cloned().unwrap());
+        assert_eq!(got.len(), 1);
+
+        // A folder removed from the server (or excluded via skip_folders) is
+        // pruned from the snapshot together with its cached messages.
+        FolderRepo::new(db.pool()).delete(folder.id).await.unwrap();
+        snapshot
+            .apply_event(
+                &db,
+                &SyncEvent::FolderListUpdated {
+                    account_id: acc.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!snapshot.read(|s| s.messages_by_folder.contains_key(&folder.id)));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

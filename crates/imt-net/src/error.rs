@@ -25,6 +25,10 @@ pub enum NetError {
     #[error("parse error: {0}")]
     Parse(String),
 
+    /// Requested message/resource does not exist on the server.
+    #[error("not found: {0}")]
+    NotFound(String),
+
     /// Underlying I/O failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

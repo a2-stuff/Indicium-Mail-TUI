@@ -141,6 +141,11 @@ IMAP IDLE delivers `EXISTS` -> account_task ends IDLE, re-syncs the folder, emit
 `~/.config/indicium-mail-tui/config.toml` (loaded if present, ignored otherwise):
 
 ```toml
+[general]
+skip_folders = []               # exact folder paths excluded from sync (case-insensitive)
+# Example for Gmail (avoids syncing virtual/duplicate views):
+# skip_folders = ["[Gmail]/All Mail", "[Gmail]/Important", "[Gmail]/Starred"]
+
 [settings]
 auto_refresh_secs = 60          # 0 disables polling; IDLE remains active regardless
 mark_read_on_open = true

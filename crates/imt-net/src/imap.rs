@@ -26,8 +26,8 @@ use imt_core::{
 };
 
 use crate::backend::{
-    EnvelopeFetch, FolderInfo, FolderState, IdleEvent, IdleHandle, IdleHandleImpl, MailBackend,
-    UidRange,
+    EnvelopeFetch, FlagFetch, FolderInfo, FolderState, IdleEvent, IdleHandle, IdleHandleImpl,
+    MailBackend, UidRange,
 };
 use crate::error::{NetError, Result};
 
@@ -258,6 +258,13 @@ impl ImapBackend {
         }
     }
 
+}
+
+/// Whether a folder from `LIST` can actually be selected. Servers such as
+/// Gmail expose a `\Noselect` hierarchy placeholder (`[Gmail]`) that returns
+/// NO to SELECT and must not be synced.
+fn is_selectable(attrs: &[NameAttribute<'_>]) -> bool {
+    !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect))
 }
 
 fn map_role(path: &str, attrs: &[NameAttribute<'_>]) -> FolderRole {
@@ -524,17 +531,9 @@ pub(crate) fn parse_full_body(bytes: &[u8]) -> Result<MessageBody> {
     })
 }
 
-#[async_trait]
-impl MailBackend for ImapBackend {
-    async fn connect(&mut self) -> Result<()> {
-        if matches!(self.account.imap.tls, imt_core::Tls::None) {
-            tracing::warn!(
-                target: "imt-net::imap",
-                "IMAP connection to {} is using PLAINTEXT (Tls::None) - credentials transmitted unencrypted",
-                self.account.imap.host
-            );
-        }
-        let mut session = self.open_session().await?;
+impl ImapBackend {
+    /// Install a freshly authenticated session and probe its capabilities.
+    async fn install_session(&self, mut session: ImapSession) -> Result<()> {
         // Probe IDLE capability once at connect time so later `idle()` calls can
         // pick the push or polling implementation without an extra round-trip.
         let (has_idle, has_move, has_uidplus) = match session.capabilities().await {
@@ -549,6 +548,71 @@ impl MailBackend for ImapBackend {
         *self.has_uidplus.lock().await = Some(has_uidplus);
         *self.session.lock().await = SessionSlot::Owned(Box::new(session));
         Ok(())
+    }
+
+    /// Drop the current session and open a fresh connection. Used to recover
+    /// from a protocol/parse error that may have left unread bytes in the
+    /// previous connection's buffer.
+    async fn reconnect(&self) -> Result<()> {
+        let session = self.open_session().await?;
+        self.install_session(session).await
+    }
+
+    /// Fetch one bounded UID set. `include_bodystructure` is disabled on the
+    /// retry path for servers (notably Gmail) that emit a malformed
+    /// BODYSTRUCTURE for an old message; the header heuristic is used instead.
+    async fn fetch_envelope_set(
+        &self,
+        folder: &str,
+        set: &str,
+        include_bodystructure: bool,
+    ) -> Result<Vec<EnvelopeFetch>> {
+        let query = if include_bodystructure {
+            "(UID FLAGS RFC822.SIZE INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])"
+        } else {
+            "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])"
+        };
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut_owned()?;
+        session
+            .select(folder)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        let stream = session
+            .uid_fetch(set, query)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        let fetches: Vec<Fetch> = stream
+            .try_collect()
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(fetches.len());
+        for f in &fetches {
+            // Ignore unsolicited/incomplete FETCH responses (e.g. flag updates
+            // without a header) that some servers interleave with our request.
+            if f.uid.is_none() || f.header().is_none() {
+                continue;
+            }
+            out.push(fetch_to_envelope(f)?);
+        }
+        Ok(out)
+    }
+
+}
+
+#[async_trait]
+impl MailBackend for ImapBackend {
+    async fn connect(&mut self) -> Result<()> {
+        if matches!(self.account.imap.tls, imt_core::Tls::None) {
+            tracing::warn!(
+                target: "imt-net::imap",
+                "IMAP connection to {} is using PLAINTEXT (Tls::None) - credentials transmitted unencrypted",
+                self.account.imap.host
+            );
+        }
+        let session = self.open_session().await?;
+        self.install_session(session).await
     }
 
     async fn disconnect(&mut self) -> Result<()> {
@@ -574,6 +638,10 @@ impl MailBackend for ImapBackend {
 
         let mut out = Vec::with_capacity(names.len());
         for n in &names {
+            if !is_selectable(n.attributes()) {
+                tracing::debug!(folder = %n.name(), "skipping non-selectable folder");
+                continue;
+            }
             let path = n.name().to_string();
             let role = map_role(&path, n.attributes());
             let display = folder_display_name(&path, n.delimiter());
@@ -624,34 +692,64 @@ impl MailBackend for ImapBackend {
         folder: &str,
         uid_range: UidRange,
     ) -> Result<Vec<EnvelopeFetch>> {
-        let set = uid_range.to_imap_set();
-        if set.is_empty() {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        for chunk in uid_range.split() {
+            let set = chunk.to_imap_set();
+            if set.is_empty() {
+                continue;
+            }
+            match self.fetch_envelope_set(folder, &set, true).await {
+                Ok(mut envelopes) => out.append(&mut envelopes),
+                Err(first_err) => {
+                    // A malformed BODYSTRUCTURE (Gmail returns one for some
+                    // very old messages) makes async-imap's parser error out
+                    // and leaves unread bytes in the connection. Drop that
+                    // connection, reconnect, and retry the chunk without
+                    // BODYSTRUCTURE; the header Content-Type heuristic still
+                    // detects attachments.
+                    tracing::warn!(
+                        target: "imt-net::imap",
+                        folder,
+                        set = %set,
+                        error = %first_err,
+                        "envelope fetch failed; retrying chunk without BODYSTRUCTURE on a fresh connection"
+                    );
+                    self.reconnect().await?;
+                    let mut envelopes = self.fetch_envelope_set(folder, &set, false).await?;
+                    out.append(&mut envelopes);
+                }
+            }
         }
+        Ok(out)
+    }
 
+    async fn fetch_flags(&mut self, folder: &str, uid_range: UidRange) -> Result<Vec<FlagFetch>> {
         let mut guard = self.session.lock().await;
         let session = guard.as_mut_owned()?;
-
         session
             .select(folder)
             .await
             .map_err(|e| NetError::Protocol(e.to_string()))?;
 
-        let stream = session
-            .uid_fetch(
-                set,
-                "(UID FLAGS RFC822.SIZE INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])",
-            )
-            .await
-            .map_err(|e| NetError::Protocol(e.to_string()))?;
-        let fetches: Vec<Fetch> = stream
-            .try_collect()
-            .await
-            .map_err(|e| NetError::Protocol(e.to_string()))?;
-
-        let mut out = Vec::with_capacity(fetches.len());
-        for f in &fetches {
-            out.push(fetch_to_envelope(f)?);
+        let mut out = Vec::new();
+        for chunk in uid_range.split() {
+            let set = chunk.to_imap_set();
+            if set.is_empty() {
+                continue;
+            }
+            let stream = session
+                .uid_fetch(set, "(UID FLAGS)")
+                .await
+                .map_err(|e| NetError::Protocol(e.to_string()))?;
+            let fetches: Vec<Fetch> = stream
+                .try_collect()
+                .await
+                .map_err(|e| NetError::Protocol(e.to_string()))?;
+            for f in &fetches {
+                let Some(uid) = f.uid else { continue; };
+                let flags: Vec<Flag> = f.flags().filter_map(|fl| convert_flag(&fl)).collect();
+                out.push(FlagFetch { uid, flags });
+            }
         }
         Ok(out)
     }
@@ -676,7 +774,7 @@ impl MailBackend for ImapBackend {
 
         let f = fetches
             .first()
-            .ok_or_else(|| NetError::Protocol(format!("uid {} not found", uid)))?;
+            .ok_or_else(|| NetError::NotFound(format!("uid {} not found", uid)))?;
         let body_bytes = f
             .body()
             .ok_or_else(|| NetError::Protocol("fetch missing body".into()))?;
@@ -1030,6 +1128,205 @@ impl IdleHandleImpl for PollingIdle {
     }
 }
 
+
+#[cfg(test)]
+mod selectable_tests {
+    use super::is_selectable;
+    use async_imap::types::NameAttribute;
+
+    #[test]
+    fn noselect_folder_is_skipped() {
+        assert!(!is_selectable(&[NameAttribute::NoSelect, NameAttribute::NoInferiors]));
+        assert!(is_selectable(&[NameAttribute::Sent]));
+        assert!(is_selectable(&[]));
+    }
+}
+
+#[cfg(test)]
+mod fetch_recovery_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use imt_core::{AccountId, ImapConfig, SmtpConfig};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn test_account(port: u16) -> Account {
+        let auth = AuthMethod::Password { username: "user".into() };
+        Account {
+            id: AccountId::new(),
+            display_name: "Test".into(),
+            address: Address::new("user@example.com"),
+            imap: ImapConfig {
+                host: "127.0.0.1".into(),
+                port,
+                tls: Tls::None,
+                auth: auth.clone(),
+                protocol: Default::default(),
+            },
+            smtp: SmtpConfig { host: "127.0.0.1".into(), port: 1, tls: Tls::None, auth },
+            order: 0,
+            keep_on_server: true,
+        }
+    }
+
+    async fn handle_mock_connection(
+        stream: tokio::net::TcpStream,
+        connection: usize,
+        retried_without_bs: Arc<AtomicBool>,
+    ) {
+        let header = b"From: a@b.com\r\nSubject: hi\r\n\r\n";
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let hello = b"* OK [CAPABILITY IMAP4rev1 IDLE] mock ready\r\n";
+        if write_half.write_all(hello).await.is_err() {
+            return;
+        }
+        loop {
+            let mut line = String::new();
+            let Ok(n) = reader.read_line(&mut line).await else { break; };
+            if n == 0 { break; }
+            let line = line.trim_end_matches(['\r', '\n']);
+            let mut parts = line.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("").to_string();
+            let command = parts.next().unwrap_or("").to_ascii_uppercase();
+
+            let response = if command.starts_with("LOGIN") {
+                format!("{tag} OK LOGIN completed\r\n")
+            } else if command.starts_with("CAPABILITY") {
+                format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY completed\r\n")
+            } else if command.starts_with("SELECT") {
+                format!("{tag} OK [READ-WRITE] SELECT completed\r\n")
+            } else if command.starts_with("UID FETCH") {
+                if command.contains("BODY.PEEK[]") {
+                    // Missing UID: server acknowledges the command with no FETCH.
+                    format!("{tag} OK UID FETCH completed\r\n")
+                } else if command.contains("(UID FLAGS)") {
+                    format!(
+                        "* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged))\r\n{tag} OK UID FETCH completed\r\n"
+                    )
+                } else if connection == 0 {
+                    // Malformed nested BODYSTRUCTURE like Gmail returns for
+                    // some legacy messages; async-imap's parser fails here.
+                    let mut r = String::from(
+                        "* 1 FETCH (UID 1 RFC822.SIZE 169014 INTERNALDATE \"10-Jan-2008 16:53:17 +0000\" FLAGS (\\Seen) BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"windows-1251\") NIL NIL \"8BIT\" 382 8 NIL NIL NIL)(\"APPLICATION\" \"X-ZIP-COMPRESSED\" (\"NAME\" \"forum.zip\") NIL NIL \"BASE64\" 164200 NIL (\"ATTACHMENT\" (\"FILENAME\" \"forum.zip\")) NIL)(\"ALTERNATIVE\" (\"NAME\" \"attachment0\") (\"ATTACHMENT\" (\"FILENAME\" \"attachment0\")) NIL) \"MIXED\" (\"BOUNDARY\" \"----1Dy1IKW5-ZMTIx1G41VV3StQG:1199983994\") NIL NIL)",
+                    );
+                    r.push_str(&format!(" BODY[HEADER] {{{}}}\r\n", header.len()));
+                    r.push_str(std::str::from_utf8(header).unwrap());
+                    r.push_str(&format!(")\r\n{tag} OK UID FETCH completed\r\n"));
+                    r
+                } else {
+                    if !command.contains("BODYSTRUCTURE") {
+                        retried_without_bs.store(true, Ordering::SeqCst);
+                    }
+                    let mut r = String::from(
+                        "* 1 FETCH (UID 1 RFC822.SIZE 10 INTERNALDATE \"01-Jan-2020 08:00:00 +0000\" FLAGS (\\Seen)",
+                    );
+                    r.push_str(&format!(" BODY[HEADER] {{{}}}\r\n", header.len()));
+                    r.push_str(std::str::from_utf8(header).unwrap());
+                    r.push_str(&format!(")\r\n{tag} OK UID FETCH completed\r\n"));
+                    r
+                }
+            } else if command.starts_with("LOGOUT") {
+                let _ = write_half
+                    .write_all(format!("* BYE mock closing\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                    .await;
+                break;
+            } else {
+                format!("{tag} OK mock completed\r\n")
+            };
+            if write_half.write_all(response.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn mock_imap_server(listener: TcpListener, retried_without_bs: Arc<AtomicBool>) {
+        for connection in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else { return; };
+            let retried = Arc::clone(&retried_without_bs);
+            tokio::spawn(async move {
+                handle_mock_connection(stream, connection, retried).await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_bodystructure_retries_without_it_on_fresh_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let retried = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(mock_imap_server(listener, Arc::clone(&retried)));
+
+        let provider: PasswordProvider = Arc::new(|_| Some("pass".into()));
+        let mut backend = ImapBackend::new(test_account(port), provider);
+        backend.connect().await.unwrap();
+        let envelopes = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.fetch_envelopes("INBOX", UidRange::Range(1, 10)),
+        )
+        .await
+        .expect("fetch timed out")
+        .expect("fetch should recover");
+
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0].uid, 1);
+        assert_eq!(envelopes[0].headers.subject, "hi");
+        assert!(retried.load(Ordering::SeqCst));
+        let _ = backend.disconnect().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_flags_returns_uid_flags() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let retried = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(mock_imap_server(listener, Arc::clone(&retried)));
+
+        let provider: PasswordProvider = Arc::new(|_| Some("pass".into()));
+        let mut backend = ImapBackend::new(test_account(port), provider);
+        backend.connect().await.unwrap();
+        let flags = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.fetch_flags("INBOX", UidRange::Range(1, 10)),
+        )
+        .await
+        .expect("flags fetch timed out")
+        .expect("flags fetch should succeed");
+
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].uid, 1);
+        assert!(flags[0].flags.contains(&Flag::Seen));
+        assert!(flags[0].flags.contains(&Flag::Flagged));
+        let _ = backend.disconnect().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_body_returns_not_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let retried = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(mock_imap_server(listener, Arc::clone(&retried)));
+
+        let provider: PasswordProvider = Arc::new(|_| Some("pass".into()));
+        let mut backend = ImapBackend::new(test_account(port), provider);
+        backend.connect().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.fetch_body("INBOX", 387054),
+        )
+        .await
+        .expect("body fetch timed out");
+        assert!(matches!(result, Err(NetError::NotFound(_))));
+        let _ = backend.disconnect().await;
+        server.abort();
+    }
+}
 
 #[cfg(test)]
 mod attach_detect_tests {
