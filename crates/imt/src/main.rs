@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
 use imt_store::Db;
-use imt_sync::SyncEngine;
+use imt_sync::{SyncEngine, SyncOptions};
 use imt_tui::InMemoryDataSource;
 use tokio::sync::mpsc;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -162,15 +162,21 @@ async fn main() -> anyhow::Result<()> {
         Cmd::ListAccounts => cli::list_accounts(&db_path).await,
         Cmd::DeleteAccount { id } => cli::delete_account(&db_path, &id).await,
         Cmd::Run { mock } => run_tui(mock, &db_path, args.config.clone()).await,
-        Cmd::Mcp => run_mcp(&db_path).await,
+        Cmd::Mcp => run_mcp(&db_path, args.config.clone()).await,
     }
 }
 
-async fn run_mcp(db_path: &std::path::Path) -> anyhow::Result<()> {
+async fn run_mcp(db_path: &std::path::Path, cfg_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let dirs = project_dirs()?;
+    let cfg_path = cfg_path.unwrap_or_else(|| dirs.config_dir().join("config.toml"));
+    let cfg = config::Config::load_or_default(&cfg_path)?;
     tracing::info!("starting MCP server, db={}", db_path.display());
     let db = Arc::new(Db::open(db_path).await.context("opening database")?);
 
-    let (engine, mut event_rx) = SyncEngine::new(db.clone());
+    let (engine, mut event_rx) = SyncEngine::with_options(
+        db.clone(),
+        SyncOptions { skip_folders: cfg.general.skip_folders.clone() },
+    );
     let engine = Arc::new(engine);
 
     // Start account workers for all configured accounts (in parallel)
@@ -222,7 +228,10 @@ async fn run_tui(mock: bool, db_path: &std::path::Path, cfg_path: Option<PathBuf
     let snapshot = Snapshot::new();
     snapshot.hydrate_from_db(&db).await?;
 
-    let (engine, mut event_rx) = SyncEngine::new(db.clone());
+    let (engine, mut event_rx) = SyncEngine::with_options(
+        db.clone(),
+        SyncOptions { skip_folders: cfg.general.skip_folders.clone() },
+    );
     let engine = Arc::new(engine);
 
     let accounts = imt_store::AccountRepo::new(db.pool()).list().await?;

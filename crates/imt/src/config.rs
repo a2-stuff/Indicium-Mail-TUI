@@ -37,6 +37,10 @@ pub struct GeneralConfig {
     /// Editor used for compose body when user presses Ctrl-E.
     #[serde(default = "default_editor")]
     pub editor: String,
+    /// Exact folder paths excluded from sync (case-insensitive), e.g.
+    /// `["[Gmail]/All Mail", "[Gmail]/Important", "[Gmail]/Starred"]`.
+    #[serde(default)]
+    pub skip_folders: Vec<String>,
 }
 
 fn default_editor() -> String {
@@ -45,7 +49,7 @@ fn default_editor() -> String {
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { html_external: false, editor: default_editor() }
+        Self { html_external: false, editor: default_editor(), skip_folders: Vec::new() }
     }
 }
 
@@ -80,5 +84,25 @@ impl Config {
         let cfg: Self = toml::from_str(&text)
             .with_context(|| format!("parsing config {}", path.display()))?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn skip_folders_defaults_and_parses() {
+        let default: Config = toml::from_str("").unwrap();
+        assert!(default.general.skip_folders.is_empty());
+
+        let cfg: Config = toml::from_str(
+            "[general]\nskip_folders = [\"[Gmail]/All Mail\", \"[Gmail]/Important\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.general.skip_folders,
+            vec!["[Gmail]/All Mail".to_string(), "[Gmail]/Important".to_string()]
+        );
     }
 }

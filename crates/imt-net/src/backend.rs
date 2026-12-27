@@ -40,6 +40,13 @@ pub struct FolderState {
     pub unseen: u32,
 }
 
+/// Maximum UID span requested in one IMAP `FETCH` command. Keeping requests
+/// bounded limits per-response memory use and means one malformed response
+/// cannot fail an entire large folder.
+const UID_FETCH_CHUNK: u32 = 10_000;
+/// Maximum number of explicit UIDs in one `UID FETCH` command.
+const UID_SET_FETCH_CHUNK: usize = 500;
+
 /// Selector for which UIDs should be fetched.
 #[derive(Debug, Clone)]
 pub enum UidRange {
@@ -67,6 +74,35 @@ impl UidRange {
                 }
             }
             UidRange::All => "1:*".to_string(),
+        }
+    }
+
+    /// Split this range into bounded sub-ranges suitable for one `FETCH`
+    /// each. Keeps large folders (e.g. Gmail's All Mail) from producing a
+    /// single unbounded response and lets callers persist progress per chunk.
+    pub fn split(&self) -> Vec<UidRange> {
+        match self {
+            UidRange::Range(start, end) if start <= end => {
+                let mut out = Vec::new();
+                let mut chunk_start = *start;
+                loop {
+                    let chunk_end = chunk_start
+                        .saturating_add(UID_FETCH_CHUNK - 1)
+                        .min(*end);
+                    out.push(UidRange::Range(chunk_start, chunk_end));
+                    if chunk_end >= *end {
+                        break;
+                    }
+                    chunk_start = chunk_end + 1;
+                }
+                out
+            }
+            UidRange::Range(_, _) => Vec::new(),
+            UidRange::Set(uids) => uids
+                .chunks(UID_SET_FETCH_CHUNK)
+                .map(|chunk| UidRange::Set(chunk.to_vec()))
+                .collect(),
+            UidRange::All => vec![UidRange::All],
         }
     }
 }
@@ -194,4 +230,35 @@ pub trait MailBackend: Send {
     /// Begin an IDLE session against `folder`. Falls back to polling if the
     /// server does not advertise IDLE.
     async fn idle(&mut self, folder: &str) -> Result<IdleHandle>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UidRange, UID_FETCH_CHUNK};
+
+    #[test]
+    fn range_splits_into_bounded_chunks() {
+        let chunks = UidRange::Range(1, UID_FETCH_CHUNK + 5).split();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].to_imap_set(), format!("1:{}", UID_FETCH_CHUNK));
+        assert_eq!(
+            chunks[1].to_imap_set(),
+            format!("{}:{}", UID_FETCH_CHUNK + 1, UID_FETCH_CHUNK + 5)
+        );
+    }
+
+    #[test]
+    fn single_range_and_empty_range() {
+        assert_eq!(UidRange::Range(10, 20).split().len(), 1);
+        assert!(UidRange::Range(20, 10).split().is_empty());
+    }
+
+    #[test]
+    fn explicit_set_splits_by_count() {
+        let uids = (1..=600).collect();
+        let chunks = UidRange::Set(uids).split();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].to_imap_set().split(',').count(), 500);
+        assert_eq!(chunks[1].to_imap_set().split(',').count(), 100);
+    }
 }

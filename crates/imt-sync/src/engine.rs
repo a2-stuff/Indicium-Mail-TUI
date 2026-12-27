@@ -16,7 +16,7 @@ use imt_net::smtp::{BuildDraft, DraftAttachmentRef};
 use imt_net::{build_rfc822, SmtpSender};
 use imt_store::{secrets, AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo};
 
-use crate::account_task::{run as run_account_task, AccountTaskCtx};
+use crate::account_task::{fetch_and_persist_envelopes, run as run_account_task, AccountTaskCtx};
 use crate::error::{Result, SyncError};
 use crate::password::{delete_all, imap_provider_for, smtp_provider_for, store_password};
 
@@ -31,6 +31,14 @@ pub struct OAuthExchange {
     pub redirect_uri: String,
 }
 
+/// Options controlling sync behaviour.
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    /// Case-insensitive folder paths excluded from sync. Useful for Gmail's
+    /// virtual/duplicate folders such as `[Gmail]/All Mail`.
+    pub skip_folders: Vec<String>,
+}
+
 /// Handle for a running per-account worker.
 struct AccountTask {
     cancel: Arc<Notify>,
@@ -42,16 +50,26 @@ pub struct SyncEngine {
     db: Arc<Db>,
     tx: mpsc::UnboundedSender<SyncEvent>,
     tasks: Arc<Mutex<HashMap<AccountId, AccountTask>>>,
+    skip_folders: Arc<Vec<String>>,
 }
 
 impl SyncEngine {
     /// Construct a new engine and return it together with the event receiver.
     pub fn new(db: Arc<Db>) -> (Self, mpsc::UnboundedReceiver<SyncEvent>) {
+        Self::with_options(db, SyncOptions::default())
+    }
+
+    /// Construct an engine with explicit sync options.
+    pub fn with_options(
+        db: Arc<Db>,
+        options: SyncOptions,
+    ) -> (Self, mpsc::UnboundedReceiver<SyncEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let engine = Self {
             db,
             tx,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            skip_folders: Arc::new(options.skip_folders),
         };
         (engine, rx)
     }
@@ -119,6 +137,9 @@ impl SyncEngine {
     pub async fn sync_folder(&self, account: AccountId, folder_id: FolderId) -> Result<()> {
         let acc = AccountRepo::new(self.db.pool()).get(account).await?;
         let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        if crate::account_task::is_folder_skipped(&folder.path, &self.skip_folders) {
+            return Ok(());
+        }
 
         let provider = imap_provider_for(&acc);
         let mut backend = crate::backend::make_backend(&acc, provider);
@@ -136,56 +157,41 @@ impl SyncEngine {
             .attachments_scanned(folder_id)
             .await
             .unwrap_or(false);
+        let needs_full_resync =
+            folder.uid_validity != 0 && folder.uid_validity != state.uid_validity;
         let last_uid_next = folder.uid_next;
-        let range = if need_attachment_scan || last_uid_next == 0 || state.uid_next <= last_uid_next {
-            imt_net::backend::UidRange::All
-        } else {
+        let range = if needs_full_resync || need_attachment_scan || last_uid_next == 0 {
+            if state.uid_next > 1 {
+                imt_net::backend::UidRange::Range(1, state.uid_next.saturating_sub(1))
+            } else {
+                imt_net::backend::UidRange::All
+            }
+        } else if state.uid_next > last_uid_next {
             imt_net::backend::UidRange::Range(
                 last_uid_next,
                 state.uid_next.saturating_sub(1).max(last_uid_next),
             )
+        } else {
+            // Nothing new since the last sync - don't re-fetch the whole folder.
+            let _ = self.tx.send(SyncEvent::SyncFinished {
+                account_id: account,
+                folder_id: Some(folder_id),
+            });
+            let _ = backend.disconnect().await;
+            return Ok(());
         };
 
-        let envelopes = backend.fetch_envelopes(&folder.path, range).await?;
-        let msg_repo = MessageRepo::new(self.db.pool());
-        for env in envelopes {
-            let existing = msg_repo
-                .get_by_uid(folder_id, Uid(env.uid))
-                .await
-                .ok();
-            let message = match existing {
-                Some(mut m) => {
-                    m.flags = env.flags.clone();
-                    m.headers = env.headers.clone();
-                    m.size = env.size;
-                    m.internal_date = env.internal_date;
-                    // Keep a known-true (from a fetched body) but let the header
-                    // heuristic light it up before the body is fetched.
-                    m.has_attachments = m.has_attachments || env.has_attachments;
-                    m
-                }
-                None => Message {
-                    id: MessageId::new(),
-                    account_id: account,
-                    folder_id,
-                    thread_id: None,
-                    uid: Uid(env.uid),
-                    snippet: crate::snippet::make_snippet(&env.headers.subject, 256),
-                    headers: env.headers,
-                    flags: env.flags,
-                    size: env.size,
-                    body: None,
-                    has_attachments: env.has_attachments,
-                    internal_date: env.internal_date,
-                },
-            };
-            let id = message.id;
-            msg_repo.upsert_envelope(&message).await?;
-            let _ = self.tx.send(SyncEvent::MessageAdded {
-                folder_id,
-                message_id: id,
-            });
-        }
+        fetch_and_persist_envelopes(
+            self.db.as_ref(),
+            &self.tx,
+            backend.as_mut(),
+            account,
+            folder_id,
+            &folder.path,
+            range,
+        )
+        .await
+        .map_err(SyncError::Other)?;
 
         let folder_repo = FolderRepo::new(self.db.pool());
         let updated = imt_core::Folder {
@@ -646,6 +652,7 @@ impl SyncEngine {
             tx: self.tx.clone(),
             cancel: Arc::clone(&cancel),
             account: account.clone(),
+            skip_folders: Arc::clone(&self.skip_folders),
         };
         let id = account.id;
         let handle = tokio::spawn(async move { run_account_task(ctx).await });

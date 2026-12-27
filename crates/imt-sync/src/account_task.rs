@@ -1,6 +1,6 @@
 //! Per-account async worker loop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, info, warn};
 
 use imt_core::{
-    Account, AccountId, Address, Flag, Folder, FolderId, FolderRole, Message, MessageHeaders,
-    MessageId, SyncEvent, Uid,
+    Account, AccountId, Address, Flag, Folder, FolderId, FolderRole, IncomingProtocol, Message,
+    MessageHeaders, MessageId, SyncEvent, Uid,
 };
 use imt_net::backend::{EnvelopeFetch, FolderInfo, IdleEvent, MailBackend, UidRange};
 use imt_store::{Db, FolderRepo, MessageRepo};
@@ -49,15 +49,15 @@ fn to_folder(
     }
 }
 
-/// Convert an envelope fetch into a fresh `Message` (new MessageId).
-fn to_message(account_id: AccountId, folder_id: FolderId, env: EnvelopeFetch) -> Message {
+/// Convert an envelope fetch into a `Message` with the given id.
+fn to_message(id: MessageId, account_id: AccountId, folder_id: FolderId, env: EnvelopeFetch) -> Message {
     let snippet = if env.snippet.is_empty() {
         make_snippet(&env.headers.subject, SNIPPET_MAX)
     } else {
         make_snippet(&env.snippet, SNIPPET_MAX)
     };
     Message {
-        id: MessageId::new(),
+        id,
         account_id,
         folder_id,
         thread_id: None,
@@ -72,6 +72,78 @@ fn to_message(account_id: AccountId, folder_id: FolderId, env: EnvelopeFetch) ->
     }
 }
 
+/// Persist a batch of envelopes for one folder in a single transaction and
+/// emit the corresponding `MessageAdded` events. Existing UIDs keep their
+/// message id so snapshot identities remain stable across resyncs.
+pub(crate) async fn persist_envelopes(
+    db: &Db,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+    account_id: AccountId,
+    folder_id: FolderId,
+    existing_ids: &mut HashMap<Uid, MessageId>,
+    envelopes: Vec<EnvelopeFetch>,
+) -> std::result::Result<(), String> {
+    if envelopes.is_empty() {
+        return Ok(());
+    }
+    let mut messages = Vec::with_capacity(envelopes.len());
+    let mut ids = Vec::with_capacity(envelopes.len());
+    for env in envelopes {
+        let uid = Uid(env.uid);
+        let id = match existing_ids.get(&uid) {
+            Some(id) => *id,
+            None => {
+                let id = MessageId::new();
+                existing_ids.insert(uid, id);
+                id
+            }
+        };
+        messages.push(to_message(id, account_id, folder_id, env));
+        ids.push(id);
+    }
+    MessageRepo::new(db.pool())
+        .upsert_envelopes(&messages)
+        .await
+        .map_err(|e| format!("upsert messages: {}", e))?;
+    for message_id in ids {
+        let _ = tx.send(SyncEvent::MessageAdded { folder_id, message_id });
+    }
+    Ok(())
+}
+
+/// Fetch `range` in bounded chunks and persist each chunk as soon as it
+/// arrives. Returns the total number of envelopes processed.
+pub(crate) async fn fetch_and_persist_envelopes(
+    db: &Db,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+    backend: &mut dyn MailBackend,
+    account_id: AccountId,
+    folder_id: FolderId,
+    folder_path: &str,
+    range: UidRange,
+) -> std::result::Result<usize, String> {
+    let mut existing_ids = MessageRepo::new(db.pool())
+        .uid_ids_by_folder(folder_id)
+        .await
+        .map_err(|e| format!("load existing uids: {}", e))?;
+    let mut total = 0;
+    for chunk in range.split() {
+        let envelopes = backend
+            .fetch_envelopes(folder_path, chunk)
+            .await
+            .map_err(|e| format!("fetch envelopes: {}", e))?;
+        total += envelopes.len();
+        persist_envelopes(db, tx, account_id, folder_id, &mut existing_ids, envelopes).await?;
+    }
+    Ok(total)
+}
+
+/// Whether a server folder is excluded by the configured skip list
+/// (case-insensitive exact path match).
+pub(crate) fn is_folder_skipped(path: &str, skip_folders: &[String]) -> bool {
+    skip_folders.iter().any(|p| p.eq_ignore_ascii_case(path))
+}
+
 /// Configuration for a spawned account worker.
 pub struct AccountTaskCtx {
     /// Database handle.
@@ -82,6 +154,8 @@ pub struct AccountTaskCtx {
     pub cancel: Arc<Notify>,
     /// Account being synchronised.
     pub account: Account,
+    /// Folder paths excluded from sync (and hidden from the folder list).
+    pub skip_folders: Arc<Vec<String>>,
 }
 
 /// Run the per-account loop until cancelled.
@@ -166,6 +240,11 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
                 account_id: Some(ctx.account.id),
                 message: format!("folder {}: {}", f.path, e),
             });
+            // A protocol/parse failure can leave unread data on the session
+            // and poison later SELECT/IDLE calls. Start the next folder on a
+            // fresh connection instead of cascading errors through the rest
+            // of the list.
+            reconnect_backend(backend.as_mut()).await?;
         }
     }
 
@@ -224,6 +303,18 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
     }
 }
 
+/// Drop the current session and reconnect. Bounded so a dead socket cannot
+/// block the account worker indefinitely during logout.
+async fn reconnect_backend(
+    backend: &mut dyn MailBackend,
+) -> std::result::Result<(), SyncErrorReason> {
+    let _ = tokio::time::timeout(Duration::from_secs(10), backend.disconnect()).await;
+    backend
+        .connect()
+        .await
+        .map_err(|e| SyncErrorReason::Other(format!("reconnect: {}", e)))
+}
+
 async fn sync_folder_list(
     ctx: &AccountTaskCtx,
     backend: &mut dyn MailBackend,
@@ -243,6 +334,10 @@ async fn sync_folder_list(
 
     let mut out = Vec::with_capacity(infos.len());
     for info in &infos {
+        if is_folder_skipped(&info.path, &ctx.skip_folders) {
+            debug!(target: "imt-sync::account_task", folder = %info.path, "skipping folder (skip_folders)");
+            continue;
+        }
         let prev = by_path.get(&info.path).copied();
         let id = prev.map(|f| f.id).unwrap_or_else(FolderId::new);
         let folder = to_folder(ctx.account.id, id, info, prev);
@@ -251,6 +346,21 @@ async fn sync_folder_list(
             .await
             .map_err(|e| SyncErrorReason::Other(format!("upsert folder: {}", e)))?;
         out.push(folder);
+    }
+
+    // Drop local rows for folders the server no longer lists or that are now
+    // excluded by `skip_folders` (e.g. Gmail's non-selectable `[Gmail]`
+    // placeholder filtered out by list_folders). Only IMAP: POP3's local
+    // Sent/Drafts/Trash folders are intentionally not returned by list_folders.
+    if ctx.account.imap.protocol == IncomingProtocol::Imap {
+        let server_paths: HashSet<&str> = out.iter().map(|f| f.path.as_str()).collect();
+        for prev in &existing {
+            if !server_paths.contains(prev.path.as_str()) {
+                if let Err(e) = folder_repo.delete(prev.id).await {
+                    warn!(target: "imt-sync::account_task", "delete stale folder {}: {}", prev.path, e);
+                }
+            }
+        }
     }
 
     let _ = ctx.tx.send(SyncEvent::FolderListUpdated {
@@ -319,44 +429,23 @@ async fn sync_one_folder(
         server_exists = state.exists,
         "fetching envelopes"
     );
-    let envelopes = backend
-        .fetch_envelopes(&folder.path, range)
-        .await
-        .map_err(|e| SyncErrorReason::Other(format!("fetch envelopes: {}", e)))?;
+    let count = fetch_and_persist_envelopes(
+        ctx.db.as_ref(),
+        &ctx.tx,
+        backend,
+        ctx.account.id,
+        folder.id,
+        &folder.path,
+        range,
+    )
+    .await
+    .map_err(SyncErrorReason::Other)?;
     info!(
         target: "imt-sync::account_task",
         folder = %folder.path,
-        count = envelopes.len(),
+        count,
         "envelopes fetched"
     );
-
-    let msg_repo = MessageRepo::new(ctx.db.pool());
-    for env in envelopes {
-        let existing = msg_repo
-            .get_by_uid(folder.id, Uid(env.uid))
-            .await
-            .ok();
-        let message = match existing {
-            Some(mut m) => {
-                m.flags = env.flags.clone();
-                m.headers = env.headers.clone();
-                m.size = env.size;
-                m.internal_date = env.internal_date;
-                m.has_attachments = m.has_attachments || env.has_attachments;
-                m
-            }
-            None => to_message(ctx.account.id, folder.id, env),
-        };
-        let new_id = message.id;
-        msg_repo
-            .upsert_envelope(&message)
-            .await
-            .map_err(|e| SyncErrorReason::Other(format!("upsert message: {}", e)))?;
-        let _ = ctx.tx.send(SyncEvent::MessageAdded {
-            folder_id: folder.id,
-            message_id: new_id,
-        });
-    }
 
     let updated = Folder {
         uid_validity: state.uid_validity,
@@ -406,4 +495,19 @@ fn _force_use_unused_imports(
     _: &MessageId,
 ) {
     debug!("noop");
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::is_folder_skipped;
+
+    #[test]
+    fn skip_folder_is_case_insensitive_exact_match() {
+        let skip = vec!["[Gmail]/All Mail".to_string()];
+        assert!(is_folder_skipped("[Gmail]/All Mail", &skip));
+        assert!(is_folder_skipped("[gmail]/all mail", &skip));
+        assert!(!is_folder_skipped("[Gmail]/All Mail/sub", &skip));
+        assert!(!is_folder_skipped("INBOX", &skip));
+        assert!(!is_folder_skipped("INBOX", &[]));
+    }
 }

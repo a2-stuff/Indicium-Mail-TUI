@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`[general] skip_folders` config option** to exclude exact folder paths from sync (case-insensitive). Useful for Gmail's virtual/duplicate views, e.g. `skip_folders = ["[Gmail]/All Mail", "[Gmail]/Important", "[Gmail]/Starred"]`. Excluded folders are also removed from the local folder list/cache.
+
+### Fixed
+- **Large IMAP folders no longer stall or loop forever on a malformed `BODYSTRUCTURE` response.** Envelope fetches are split into bounded UID chunks; if a chunk fails (e.g. Gmail returns a broken `BODYSTRUCTURE` for an old message), the backend reconnects and retries that chunk without `BODYSTRUCTURE`, using the Content-Type header heuristic for attachment detection. Folder-level errors also trigger a reconnect instead of poisoning the rest of the sync and IDLE on the same session.
+- **`\Noselect` folders** (such as Gmail's `[Gmail]` hierarchy placeholder) are skipped by folder listing and stale local folder rows are cleaned up.
+- **Manual folder refresh** (`F5`) no longer re-fetches the whole folder when there are no new UIDs.
+- **Initial sync speed on large mailboxes:** `MessageAdded` snapshot updates now fetch only the single message instead of re-reading the 500-row window per event, and envelope persistence batches SQLite upserts in a transaction per fetch chunk.
+
 ## [0.3.0] - 2026-06-23
 
 ### Added

@@ -1,5 +1,7 @@
 //! Message persistence (envelopes, bodies, flags).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use imt_core::{
     AccountId, Address, Attachment, Flag, FolderId, Message, MessageBody, MessageHeaders,
@@ -22,78 +24,110 @@ impl<'a> MessageRepo<'a> {
 
     /// Insert or replace the envelope of a message (no body).
     pub async fn upsert_envelope(&self, m: &Message) -> Result<()> {
-        let id_bytes = uuid_bytes(&m.id.0);
-        let acc_bytes = uuid_bytes(&m.account_id.0);
-        let folder_bytes = uuid_bytes(&m.folder_id.0);
-        let thread_bytes: Option<Vec<u8>> = m.thread_id.map(|t| uuid_bytes(&t.0));
-        let refs_json = serde_json::to_string(&m.headers.references)?;
-        let from_json = serde_json::to_string(&m.headers.from)?;
-        let to_json = serde_json::to_string(&m.headers.to)?;
-        let cc_json = serde_json::to_string(&m.headers.cc)?;
-        let bcc_json = serde_json::to_string(&m.headers.bcc)?;
-        let reply_to_json = serde_json::to_string(&m.headers.reply_to)?;
-        let flags_json = serde_json::to_string(&m.flags)?;
-        let has_body: i64 = if m.body.is_some() { 1 } else { 0 };
-        let body_text: Option<String> = m.body.as_ref().and_then(|b| b.text_plain.clone());
-        let body_html: Option<String> = m.body.as_ref().and_then(|b| b.text_html.clone());
-        let attachments_json = serde_json::to_string(
-            &m.body.as_ref().map(|b| b.attachments.clone()).unwrap_or_default(),
-        )?;
+        self.upsert_envelopes(std::slice::from_ref(m)).await
+    }
 
-        sqlx::query(
-            "INSERT INTO messages (\
-                id, account_id, folder_id, thread_id, uid, \
-                rfc_message_id, in_reply_to, references_json, \
-                from_json, to_json, cc_json, bcc_json, reply_to_json, \
-                subject, date, internal_date, flags_json, size, snippet, \
-                body_text, body_html, attachments_json, has_body, has_attachments) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24) \
-             ON CONFLICT(folder_id, uid) DO UPDATE SET \
-                id = excluded.id, \
-                thread_id = excluded.thread_id, \
-                rfc_message_id = excluded.rfc_message_id, \
-                in_reply_to = excluded.in_reply_to, \
-                references_json = excluded.references_json, \
-                from_json = excluded.from_json, \
-                to_json = excluded.to_json, \
-                cc_json = excluded.cc_json, \
-                bcc_json = excluded.bcc_json, \
-                reply_to_json = excluded.reply_to_json, \
-                subject = excluded.subject, \
-                date = excluded.date, \
-                internal_date = excluded.internal_date, \
-                flags_json = excluded.flags_json, \
-                size = excluded.size, \
-                snippet = excluded.snippet, \
-                has_attachments = max(messages.has_attachments, excluded.has_attachments)",
-        )
-        .bind(&id_bytes)
-        .bind(&acc_bytes)
-        .bind(&folder_bytes)
-        .bind(thread_bytes.as_deref())
-        .bind(m.uid.0 as i64)
-        .bind(&m.headers.rfc_message_id)
-        .bind(&m.headers.in_reply_to)
-        .bind(&refs_json)
-        .bind(&from_json)
-        .bind(&to_json)
-        .bind(&cc_json)
-        .bind(&bcc_json)
-        .bind(&reply_to_json)
-        .bind(&m.headers.subject)
-        .bind(m.headers.date)
-        .bind(m.internal_date)
-        .bind(&flags_json)
-        .bind(m.size as i64)
-        .bind(&m.snippet)
-        .bind(&body_text)
-        .bind(&body_html)
-        .bind(&attachments_json)
-        .bind(has_body)
-        .bind(if m.has_attachments { 1_i64 } else { 0 })
-        .execute(self.0)
-        .await?;
+    /// Insert or replace several envelopes in one transaction. Folder sync
+    /// uses this so a large initial sync pays one commit per batch, not per
+    /// message.
+    pub async fn upsert_envelopes(&self, messages: &[Message]) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.0.begin().await?;
+        for m in messages {
+            let id_bytes = uuid_bytes(&m.id.0);
+            let acc_bytes = uuid_bytes(&m.account_id.0);
+            let folder_bytes = uuid_bytes(&m.folder_id.0);
+            let thread_bytes: Option<Vec<u8>> = m.thread_id.map(|t| uuid_bytes(&t.0));
+            let refs_json = serde_json::to_string(&m.headers.references)?;
+            let from_json = serde_json::to_string(&m.headers.from)?;
+            let to_json = serde_json::to_string(&m.headers.to)?;
+            let cc_json = serde_json::to_string(&m.headers.cc)?;
+            let bcc_json = serde_json::to_string(&m.headers.bcc)?;
+            let reply_to_json = serde_json::to_string(&m.headers.reply_to)?;
+            let flags_json = serde_json::to_string(&m.flags)?;
+            let has_body: i64 = if m.body.is_some() { 1 } else { 0 };
+            let body_text: Option<String> = m.body.as_ref().and_then(|b| b.text_plain.clone());
+            let body_html: Option<String> = m.body.as_ref().and_then(|b| b.text_html.clone());
+            let attachments_json = serde_json::to_string(
+                &m.body.as_ref().map(|b| b.attachments.clone()).unwrap_or_default(),
+            )?;
+
+            sqlx::query(
+                "INSERT INTO messages (\
+                    id, account_id, folder_id, thread_id, uid, \
+                    rfc_message_id, in_reply_to, references_json, \
+                    from_json, to_json, cc_json, bcc_json, reply_to_json, \
+                    subject, date, internal_date, flags_json, size, snippet, \
+                    body_text, body_html, attachments_json, has_body, has_attachments) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24) \
+                 ON CONFLICT(folder_id, uid) DO UPDATE SET \
+                    id = excluded.id, \
+                    thread_id = excluded.thread_id, \
+                    rfc_message_id = excluded.rfc_message_id, \
+                    in_reply_to = excluded.in_reply_to, \
+                    references_json = excluded.references_json, \
+                    from_json = excluded.from_json, \
+                    to_json = excluded.to_json, \
+                    cc_json = excluded.cc_json, \
+                    bcc_json = excluded.bcc_json, \
+                    reply_to_json = excluded.reply_to_json, \
+                    subject = excluded.subject, \
+                    date = excluded.date, \
+                    internal_date = excluded.internal_date, \
+                    flags_json = excluded.flags_json, \
+                    size = excluded.size, \
+                    snippet = excluded.snippet, \
+                    has_attachments = max(messages.has_attachments, excluded.has_attachments)",
+            )
+            .bind(&id_bytes)
+            .bind(&acc_bytes)
+            .bind(&folder_bytes)
+            .bind(thread_bytes.as_deref())
+            .bind(m.uid.0 as i64)
+            .bind(&m.headers.rfc_message_id)
+            .bind(&m.headers.in_reply_to)
+            .bind(&refs_json)
+            .bind(&from_json)
+            .bind(&to_json)
+            .bind(&cc_json)
+            .bind(&bcc_json)
+            .bind(&reply_to_json)
+            .bind(&m.headers.subject)
+            .bind(m.headers.date)
+            .bind(m.internal_date)
+            .bind(&flags_json)
+            .bind(m.size as i64)
+            .bind(&m.snippet)
+            .bind(&body_text)
+            .bind(&body_html)
+            .bind(&attachments_json)
+            .bind(has_body)
+            .bind(if m.has_attachments { 1_i64 } else { 0 })
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Map UID -> message id for every locally stored message in a folder.
+    /// Sync uses this to keep message ids stable when re-upserting envelopes.
+    pub async fn uid_ids_by_folder(&self, folder_id: FolderId) -> Result<HashMap<Uid, MessageId>> {
+        let folder_bytes = uuid_bytes(&folder_id.0);
+        let rows = sqlx::query("SELECT uid, id FROM messages WHERE folder_id = ?1")
+            .bind(&folder_bytes)
+            .fetch_all(self.0)
+            .await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let uid: i64 = row.try_get("uid")?;
+            let id: Vec<u8> = row.try_get("id")?;
+            let uuid = uuid_from_slice(&id).map_err(|e| StoreError::Other(e.to_string()))?;
+            out.insert(Uid(uid as u32), MessageId(uuid));
+        }
+        Ok(out)
     }
 
     /// Persist the decoded body for a message.
@@ -385,6 +419,39 @@ mod has_attachments_tests {
         let got = mrepo.get(m2.id).await.unwrap();
         assert!(got.has_attachments, "body with a part sets the flag");
         assert_eq!(got.body.unwrap().attachments.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn batch_upsert_and_uid_map_preserve_ids() {
+        let path = tmp_db_path();
+        let db = Db::open(&path).await.unwrap();
+        let acc = account();
+        let fld = folder(acc.id);
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+
+        let mrepo = MessageRepo::new(db.pool());
+        let m1 = envelope(acc.id, fld.id, 1, false);
+        let m2 = envelope(acc.id, fld.id, 2, true);
+        mrepo.upsert_envelopes(&[m1.clone(), m2.clone()]).await.unwrap();
+
+        let ids = mrepo.uid_ids_by_folder(fld.id).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.get(&Uid(1)), Some(&m1.id));
+        assert_eq!(ids.get(&Uid(2)), Some(&m2.id));
+
+        // Re-upserting a known UID keeps its id and does not clear an already
+        // known true has_attachments flag.
+        let mut m2_update = envelope(acc.id, fld.id, 2, false);
+        m2_update.id = m2.id;
+        m2_update.headers.subject = "updated".into();
+        mrepo.upsert_envelopes(&[m2_update]).await.unwrap();
+        let got = mrepo.get_by_uid(fld.id, Uid(2)).await.unwrap();
+        assert_eq!(got.id, m2.id);
+        assert_eq!(got.headers.subject, "updated");
+        assert!(got.has_attachments);
 
         let _ = std::fs::remove_file(&path);
     }
